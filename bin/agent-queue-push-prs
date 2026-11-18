@@ -1,0 +1,119 @@
+#!/bin/bash
+# agent-queue-push-prs — push every worktree branch that has unpushed commits and open its PR,
+# following the push-hours table in ~/.claude/CLAUDE.md. Dry run unless --apply.
+#
+# Per branch in ~/dev/worktrees/<repo>/<slug>:
+#   skip   main/master, detached HEAD, a MERGED/CLOSED PR, stacked branches (handle by hand),
+#          a dirty tree when a redate is due
+#   row    PRIVATE/INTERNAL repo or Fri/Sat or Sun–Thu before 09:00 → push as is
+#          PUBLIC/unknown (or owner/private-repo) Sun–Thu 09:00–18:29 → HELD
+#          same, Sun–Thu from 18:30 → redate first, then push
+#   then   git push -u origin <branch>; gh pr create --fill-first unless a PR is open
+#
+# Test overrides: AQ_NOW (epoch), AQ_VISIBILITY (PRIVATE|PUBLIC), AQ_ROOT (worktree root).
+# ponytail: stacked branches are skipped, not stacked-PR'd; handle them by hand.
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+APPLY=0
+[[ "${1:-}" == "--apply" ]] && APPLY=1
+ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
+NOW="${AQ_NOW:-$(date +%s)}"
+dow=$(date -r "$NOW" +%u)                  # 1=Mon … 7=Sun
+hm=$((10#$(date -r "$NOW" +%H%M)))
+floor=$(date -j -f '%Y-%m-%d %H:%M' "$(date -r "$NOW" +%Y-%m-%d) 18:30" +%s)
+
+say() { echo "$*"; }
+
+# row <visibility> → GO | HELD | REDATE
+row() {
+  case "$1" in PRIVATE | INTERNAL) echo GO; return ;; esac
+  if [[ $dow -eq 5 || $dow -eq 6 || $hm -lt 900 ]]; then echo GO
+  elif [[ $hm -lt 1830 ]]; then echo HELD
+  else echo REDATE
+  fi
+}
+
+# Pass 1: collect candidates (worktree|branch|base|count).
+cands=()
+for wt in "$ROOT"/*/*/; do
+  wt=${wt%/}
+  [[ -e "$wt/.git" ]] || continue
+  br=$(git -C "$wt" symbolic-ref --short -q HEAD) || continue
+  [[ "$br" == main || "$br" == master ]] && continue
+  git -C "$wt" fetch -q origin 2>/dev/null
+  if up=$(git -C "$wt" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); then
+    base=$up
+  else
+    def=$(git -C "$wt" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+    base=$(git -C "$wt" merge-base HEAD "$def" 2>/dev/null) || continue
+  fi
+  n=$(git -C "$wt" rev-list --count "$base..HEAD")
+  [[ "$n" -gt 0 ]] && cands+=("$wt|$br|$base|$n")
+done
+
+[[ ${#cands[@]} -eq 0 ]] && { say "nothing to push"; exit 0; }
+
+# stacked? one candidate's tip is an ancestor of another's in the same repo
+is_stacked() {
+  local wt=$1 other owt
+  for other in "${cands[@]}"; do
+    owt=${other%%|*}
+    [[ "$owt" == "$wt" ]] && continue
+    git -C "$wt" merge-base --is-ancestor "$(git -C "$owt" rev-parse HEAD 2>/dev/null)" HEAD 2>/dev/null && return 0
+    git -C "$owt" merge-base --is-ancestor "$(git -C "$wt" rev-parse HEAD)" HEAD 2>/dev/null && return 0
+  done
+  return 1
+}
+
+for c in "${cands[@]}"; do
+  IFS='|' read -r wt br base n <<<"$c"
+  tag="$(basename "$(dirname "$wt")")/$br"
+
+  if is_stacked "$wt"; then say "SKIP $tag: stacked with another branch — handle by hand"; continue; fi
+
+  state=$(cd "$wt" && gh pr view "$br" --json state -q .state 2>/dev/null || true)
+  if [[ "$state" == MERGED || "$state" == CLOSED ]]; then
+    say "SKIP $tag: its PR is $state — branch fresh from origin/main"; continue
+  fi
+
+  vis=${AQ_VISIBILITY:-$(cd "$wt" && gh repo view --json visibility,nameWithOwner -q '.visibility + " " + .nameWithOwner' 2>/dev/null || echo UNKNOWN)}
+  [[ "$vis" == *private-repo* ]] && vis=PUBLIC
+  action=$(row "${vis%% *}")
+
+  case "$action" in
+    HELD) say "HELD $tag: $n commit(s), public repo in the 09:00–18:29 hold"; continue ;;
+  esac
+
+  if [[ "$action" == REDATE ]]; then
+    if [[ -n "$(git -C "$wt" status --porcelain)" ]]; then say "SKIP $tag: dirty tree, cannot redate"; continue; fi
+    # latest commit 3–5 min before NOW, earlier ones 10–55 min apart, none before 18:30
+    t=$((NOW - 180 - RANDOM % 120)); ts=("$t")
+    for ((i = 1; i < n; i++)); do t=$((t - 600 - RANDOM % 2700)); ts=("$t" "${ts[@]}"); done
+    if [[ ${ts[0]} -lt $floor ]]; then say "SKIP $tag: $n commits do not fit between 18:30 and now"; continue; fi
+  fi
+
+  say "$([[ $APPLY -eq 1 ]] && echo PUSH || echo WOULD) $tag: $n commit(s), row $action (${vis%% *})"
+  [[ $APPLY -eq 1 ]] || continue
+
+  if [[ "$action" == REDATE ]]; then
+    tmp=$(mktemp -d)
+    for t in "${ts[@]}"; do date -r "$t" +%Y-%m-%dT%H:%M:%S%z; done >"$tmp/dates"
+    echo 0 >"$tmp/i"
+    # Amend each replayed commit with the next date: author and committer alike, signing as configured.
+    ex='i=$(($(cat '"$tmp"'/i)+1)); echo $i >'"$tmp"'/i; d=$(sed -n "${i}p" '"$tmp"'/dates); GIT_COMMITTER_DATE="$d" git commit -q --amend --no-edit --date="$d"'
+    if ! git -C "$wt" rebase --exec "$ex" "$base" >"$tmp/rebase.log" 2>&1; then
+      git -C "$wt" rebase --abort 2>/dev/null
+      say "FAIL $tag: redate rebase failed, nothing pushed ($(tail -1 "$tmp/rebase.log"))"; rm -rf "$tmp"; continue
+    fi
+    rm -rf "$tmp"
+  fi
+
+  report=$(git -C "$wt" log --format='  %h %cI %s' "$base..HEAD")   # before the push moves the upstream
+  if ! git -C "$wt" push -q -u origin "$br"; then say "FAIL $tag: push rejected"; continue; fi
+  if [[ "$state" != OPEN ]]; then
+    (cd "$wt" && gh pr create --fill-first --head "$br") || say "FAIL $tag: pushed, but gh pr create failed"
+  fi
+  say "$report"
+done

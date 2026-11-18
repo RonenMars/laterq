@@ -1,0 +1,64 @@
+---
+title: "Agent Queue"
+doc_type: reference
+topic: automation
+status: active
+summary: "A launchd-driven queue of timed shell jobs, plus a script that pushes worktree branches and opens PRs under the push-hours rules."
+---
+
+# Agent queue
+
+Run a command at a set time without a live session: a launchd agent wakes every 60 seconds and runs due jobs from `~/.agent-queue/pending/`.
+
+## Why
+
+Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile: in-session cron dies with the session, cloud routines cannot see local worktrees or Chrome, and `tmux send-keys` races with typing and permission prompts. A plain job queue owned by the OS has none of those failure modes. Agent work (`claude -p`, `codex exec`) is just another command a job can run. Phase 1 ships the runner and the push-and-PR script; the headless agent dispatchers and a `/later` enqueue skill are not built yet.
+
+## Pieces
+
+| File | Role |
+|---|---|
+| `bin/agent-queue-run` | Runs due jobs, one at a time |
+| `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
+| `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs |
+
+## A job
+
+One shell script named `<YYYY-MM-DDTHH-MM>_<slug>.job` (local time) in `~/.agent-queue/pending/`.
+The runner claims it with an atomic `mv` to `running/`, runs it, and files it under `done/` or `failed/`; output goes to `logs/<name>.log`.
+A failure raises a macOS notification.
+
+```bash
+cat > ~/.agent-queue/pending/2026-11-18T21-15_push-prs.job <<'EOF'
+~/dotfiles/bin/agent-queue-push-prs --apply
+EOF
+```
+
+A job whose time passed while the Mac slept runs on wake. Jobs run one at a time, so a long job delays later ones.
+
+## `agent-queue-push-prs`
+
+Dry run unless `--apply`. For each branch in `~/dev/worktrees/<repo>/<slug>` with unpushed commits it applies the push-hours table in `ai-tools/claude/CLAUDE.md`:
+
+- private or internal repo, Fri/Sat, or Sun–Thu before 09:00: push as is
+- public or unreadable repo (and `owner/private-repo`), Sun–Thu 09:00–18:29: held
+- same, Sun–Thu from 18:30: redate (author and committer date, 10–55 minute gaps, none before 18:30), then push
+
+It then opens the PR with `gh pr create --fill-first`. It skips main/master, a branch whose PR is MERGED or CLOSED, stacked branches, and a dirty tree when a redate is due. It never merges or deploys.
+
+## Install
+
+Rendering a plist does not install it (see `docs/tools/launchagents-install-state.md`):
+
+```bash
+~/dotfiles/scripts/render-templates.sh
+ln -sf ~/dotfiles/LaunchAgents/com.ronenmars.agent-queue.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.ronenmars.agent-queue.plist
+launchctl print gui/$UID/com.ronenmars.agent-queue | grep -E 'state|run interval'
+```
+
+## Verified and not
+
+Tested in a throwaway repo with a local bare remote: the runner moves due, failing and future jobs to `done/`, `failed/` and `pending/`; the push script holds a public repo at 10:40, redates three commits at a simulated Wednesday 21:15 (new dates 20:22, 20:43 and 21:10, author equals committer, pushed), keeps the original date for a private repo, and skips stacked and dirty branches.
+
+Not verified: commit signing during the redate under launchd (signing as configured may need an agent that launchd cannot reach), and `gh pr create` and `gh repo view` against GitHub, since the sandbox remote is not GitHub.

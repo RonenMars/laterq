@@ -1,0 +1,33 @@
+#!/bin/bash
+# agent-queue-run — run due jobs from ~/.agent-queue/pending (launchd calls this every 60s).
+#
+# A job is one shell script named <YYYY-MM-DDTHH-MM>_<slug>.job (local time). When the stamp is
+# due, the runner claims it with an atomic mv (no lock needed), runs it, and files it under
+# done/ or failed/ with its output in logs/. A failure raises a macOS notification.
+#
+# ponytail: jobs run one at a time, so a long agent run delays later jobs; background them
+# (and set AbandonProcessGroup in the plist) if that bites. A job whose time passed while the
+# Mac slept runs on wake; add a max-lateness check if a stale run is ever unwanted.
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+mkdir -p "$Q"/pending "$Q"/running "$Q"/done "$Q"/failed "$Q"/logs
+
+now=$(date +%Y-%m-%dT%H-%M)
+
+for job in "$Q"/pending/*.job; do
+  [[ -e "$job" ]] || continue
+  name=${job##*/}
+  [[ "${name%%_*}" > "$now" ]] && continue
+  mv "$job" "$Q/running/$name" 2>/dev/null || continue   # lost the claim to another runner
+
+  log="$Q/logs/${name%.job}.log"
+  if bash "$Q/running/$name" >"$log" 2>&1; then
+    mv "$Q/running/$name" "$Q/done/$name"
+  else
+    mv "$Q/running/$name" "$Q/failed/$name"
+    osascript -e "display notification \"$name failed — see $log\" with title \"Agent queue\"" 2>/dev/null || true
+  fi
+done
