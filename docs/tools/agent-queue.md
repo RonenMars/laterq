@@ -35,6 +35,8 @@ cat > ~/.agent-queue/pending/2026-11-18T21-15_push-prs.job <<'EOF'
 EOF
 ```
 
+Queued runs use `--permission-mode dontAsk`, so only the fixed allowlist works; git commands additionally need the worktree to be trusted by Claude Code (open `claude` in it once). See `docs/tools/agent-queue-phase2-design.md`.
+
 A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails.
 
 A job whose time passed while the Mac slept runs on wake. Jobs run one at a time, so a long job delays later ones.

@@ -57,9 +57,15 @@ The runner needs no new format: it still runs a script. `depends-on` is the one 
 ## The driver
 
 - Claude Code only, run headless with `claude -p`.
-- Fixed limits on every run: `--allowedTools` from a short list, and `--max-budget-usd`. Both flags exist in `claude --help` (checked 2026-11-18).
+- Fixed limits on every run: `--allowedTools` from a short list, `--permission-mode dontAsk` and `--max-budget-usd`. Both flags exist in `claude --help` (checked 2026-11-18).
 - `--max-turns` is not in `claude --help` (checked 2026-11-18), so the budget cap is the hard stop: `later --budget` defaults to 2 and is capped at 5.
 - One job at a time (unchanged), so a long task delays the rest. Background execution is a later change.
+
+## Why dontAsk, and the trust catch
+
+`~/.claude/settings.json` sets `defaultMode: auto`, and a headless run inherits it. In auto mode a classifier approved `touch denied.txt` even though it was not on the allowlist, so the list was advisory. With `--permission-mode dontAsk` anything not on the list is denied (tested: `touch` and `curl` denied, `.git/hooks/pre-commit` write denied).
+
+The catch, tested 2026-11-18: under dontAsk, `Bash(git ...)` allow rules did not take effect in a directory without its own trust entry in `~/.claude.json` (`~/dev` is trusted, `~/dev/worktrees/*` is not inherited, and none of the 30 worktrees has an entry). A real worktree (`ali-sum/build-extension`) and fresh sandbox repos denied `git log`; `~/dotfiles`, which is trusted, allowed it; a bare `Bash` or `Bash(ls:*)` rule worked everywhere. The cause is inferred from that pattern, not read from the CLI. Owner's decision: keep dontAsk and trust each worktree that needs git by opening `claude` there once. In an untrusted worktree a queued run can read, edit and write but not run git.
 
 ## Trust
 
@@ -100,7 +106,9 @@ One real headless run through the runner (`claude -p`, budget 0.5): the job reac
 
 Also verified after the final change: `later` writes to `pending/` by default and to `inbox/` with `--review`; a headless run wrote an allowed file and was denied `.git/hooks/pre-commit`; a job queued with `later` ran to `done/` through the installed launchd agent (about 70 seconds from queueing, `claude` works under launchd's minimal PATH).
 
-Not verified: that other off-allowlist tools (for example `Bash(rm ...)`) are denied rather than prompting, `/inbox` itself (no inbox file has gone through it), commit signing inside a headless run. A headless run in a worktree leaves a `.remember/` folder from the Remember plugin hook; keep it out of `git add`. No mutant check was run.
+Verified with real headless runs under dontAsk: off-list `touch` and `curl` denied, allowlisted `git status` ran (once, in a repo where it worked), `.git/hooks` write denied, a `--review` job stayed in `inbox/` while the runner ran, and a commit made by a headless run in an earlier test (before dontAsk) was signed (`%G?` = G).
+
+Not verified: a headless commit under dontAsk in a trusted worktree, `/inbox` moving a job (the skill itself has not been run), and a mutant check. A headless run in a worktree leaves a `.remember/` folder from the Remember plugin hook; keep it out of `git add`. No mutant check was run.
 
 ## Open questions
 
