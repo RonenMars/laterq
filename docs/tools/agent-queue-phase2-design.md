@@ -2,13 +2,13 @@
 title: "Agent Queue Phase 2 Design"
 doc_type: plan
 topic: automation
-status: draft
+status: active
 summary: "Design for a shared task queue that any agent can add to and only Claude Code drives, on top of the Phase 1 launchd runner."
 ---
 
 # Agent queue, phase 2: many producers, one driver
 
-Status: design only, nothing built. Builds on `docs/tools/agent-queue.md` (the Phase 1 runner and `agent-queue-push-prs`).
+Status: built 2026-11-18 (`bin/later`, `depends-on` in the runner, `/inbox` skill); the per-agent instruction lines (build step 4) and the launchd install are not done. Builds on `docs/tools/agent-queue.md` (the Phase 1 runner and `agent-queue-push-prs`).
 
 ## Goal
 
@@ -58,16 +58,18 @@ The runner needs no new format: it still runs a script. `depends-on` is the one 
 
 - Claude Code only, run headless with `claude -p`.
 - Fixed limits on every run: `--allowedTools` from a short list, and `--max-budget-usd`. Both flags exist in `claude --help` (checked 2026-11-18).
-- `--max-turns` did not appear in `claude --help` on 2026-11-18; check it before relying on it, and use the budget cap as the hard stop.
+- `--max-turns` is not in `claude --help` (checked 2026-11-18), so the budget cap is the hard stop: `later --budget` defaults to 2 and is capped at 5.
 - One job at a time (unchanged), so a long task delays the rest. Background execution is a later change.
 
 ## Trust
 
 Anything that can enqueue can steer a Claude run with repo access. A prompt-injected Cursor session could queue a harmful task.
 
+Decision: inbox approval (option 1), as built. Option 2 is kept for reference.
+
 Options:
 
-1. **Inbox approval (recommended).** `later --from <anything but claude-code>` writes to `inbox/`; `/inbox` moves an approved task to `pending/`. Tasks from Claude Code itself skip the inbox.
+1. **Inbox approval (built).** `later --from <anything but claude-code>` writes to `inbox/`; `/inbox` moves an approved task to `pending/`. Tasks from Claude Code itself skip the inbox.
 2. **Direct with strict limits.** Every producer writes to `pending/`; safety rests only on the tool allowlist, budget cap and directory allowlist below.
 
 Common to both:
@@ -90,8 +92,14 @@ Common to both:
 3. Inbox directory; the `/inbox` skill is written (Claude-only, user-invoked, `disable-model-invocation`), but nothing creates inbox files until `later` exists.
 4. One line each in Codex `AGENTS.md`, the Cursor rules and a Claude skill so the agents know the command.
 
+## Verified
+
+Sandbox, 20 checks passing: `later` routes codex to `inbox/` and claude-code to `pending/`, rejects a `--cwd` outside the worktree root (plain, `..` and symlink escapes), a bad `--from`, `--at`, `--budget` or missing prompt, keeps a prompt containing `$HOME`, backticks, `$(...)` and the word PROMPT unexpanded, and the runner never touches `inbox/`, waits for a missing dependency, runs a job after its dependency, and fails a job whose dependency failed.
+One real headless run through the runner (`claude -p`, budget 0.5): the job reached `done/` and the log held the reply, in about 15 seconds.
+
+Not verified: that an off-allowlist tool is denied rather than prompting, `/inbox` itself (no inbox file has gone through it), and commit signing inside a headless run. No mutant check was run.
+
 ## Open questions
 
-- Inbox or direct (decision pending, see Trust)?
 - Does headless `claude -p` reach the Chrome extension for the website-test case? Unverified.
 - Should a failed task retry once, or only notify?

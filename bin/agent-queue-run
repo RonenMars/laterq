@@ -4,6 +4,8 @@
 # A job is one shell script named <YYYY-MM-DDTHH-MM>_<slug>.job (local time). When the stamp is
 # due, the runner claims it with an atomic mv (no lock needed), runs it, and files it under
 # done/ or failed/ with its output in logs/. A failure raises a macOS notification.
+# A job with a "# depends-on: <job name>" line waits until that job is in done/, and goes to
+# failed/ if the dependency did.
 #
 # ponytail: jobs run one at a time, so a long agent run delays later jobs; background them
 # (and set AbandonProcessGroup in the plist) if that bites. A job whose time passed while the
@@ -21,6 +23,11 @@ for job in "$Q"/pending/*.job; do
   [[ -e "$job" ]] || continue
   name=${job##*/}
   [[ "${name%%_*}" > "$now" ]] && continue
+  dep=$(sed -n 's/^# depends-on: //p' "$job" | head -1)
+  if [[ -n "$dep" && ! -e "$Q/done/$dep" ]]; then
+    if [[ -e "$Q/failed/$dep" ]]; then mv "$job" "$Q/failed/$name" 2>/dev/null; fi   # a failed dependency fails the job
+    continue
+  fi
   mv "$job" "$Q/running/$name" 2>/dev/null || continue   # lost the claim to another runner
 
   log="$Q/logs/${name%.job}.log"

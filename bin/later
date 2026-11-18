@@ -1,0 +1,83 @@
+#!/bin/bash
+# later — queue a Claude Code task from any agent. Claude Code is the only thing that runs it.
+#
+#   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] "<prompt>"
+#
+# Writes a .job into ~/.agent-queue: a producer other than claude-code lands in inbox/ and waits for
+# `/inbox` approval, claude-code's own tasks go straight to pending/. Prints the job path.
+# Design: docs/tools/agent-queue-phase2-design.md.
+#
+# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd may point).
+# ponytail: --from is a label, not authentication; the inbox is the real control.
+# ponytail: the tool allowlist below is fixed; widen it here, not per job.
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
+TOOLS='Read,Grep,Glob,Edit,Write,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
+MAX_BUDGET=5
+
+die() { echo "later: $*" >&2; exit 2; }
+
+at=; cwd=; from=unknown; dep=; budget=2
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --at) at=${2:-}; shift 2 ;;
+    --cwd) cwd=${2:-}; shift 2 ;;
+    --from) from=${2:-}; shift 2 ;;
+    --depends-on) dep=${2:-}; shift 2 ;;
+    --budget) budget=${2:-}; shift 2 ;;
+    --) shift; break ;;
+    -*) die "unknown option $1" ;;
+    *) break ;;
+  esac
+done
+prompt="$*"
+
+[[ -n "$prompt" ]] || die "missing prompt"
+[[ -n "$cwd" ]] || die "--cwd is required"
+[[ "$from" =~ ^[A-Za-z0-9._-]+$ ]] || die "--from may only contain letters, digits, . _ -"
+[[ -z "$dep" || "$dep" =~ ^[A-Za-z0-9._-]+\.job$ ]] || die "--depends-on must be a job file name"
+[[ "$budget" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget must be a number of dollars"
+awk -v b="$budget" -v m="$MAX_BUDGET" 'BEGIN { exit !(b > 0 && b <= m) }' || die "--budget must be above 0 and at most $MAX_BUDGET"
+
+dir=$(cd "$cwd" 2>/dev/null && pwd -P) || die "--cwd $cwd is not a directory"
+root=$(cd "$ROOT" 2>/dev/null && pwd -P) || die "$ROOT does not exist"
+[[ "$dir" == "$root"/* && "$dir" != *$'\n'* ]] || die "--cwd must be inside $root"
+
+if [[ -z "$at" ]]; then stamp=$(date +%Y-%m-%dT%H-%M)
+elif [[ "$at" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+  stamp="$(date +%Y-%m-%d)T${at/:/-}"
+  [[ "$stamp" < "$(date +%Y-%m-%dT%H-%M)" ]] && stamp="$(date -v+1d +%Y-%m-%d)T${at/:/-}"   # time passed today: tomorrow
+elif [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then stamp=${at/:/-}
+else die "--at must be HH:MM or YYYY-MM-DDTHH:MM"
+fi
+
+slug=$(printf '%s' "$prompt" | tr -cs 'A-Za-z0-9' '-' | cut -c1-30 | sed 's/^-//; s/-$//')
+name="${stamp}_${slug:-task}-$RANDOM.job"
+if [[ "$from" == claude-code ]]; then dest=pending; else dest=inbox; fi
+mkdir -p "$Q/$dest"
+
+# A heredoc delimiter the prompt cannot contain ends the prompt text exactly.
+tag="PROMPT_$RANDOM$RANDOM"
+tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
+{
+  echo '#!/bin/bash'
+  echo "# from: $from"
+  echo "# cwd: $dir"
+  echo "# queued: $(date +%Y-%m-%dT%H:%M)"
+  echo "# budget-usd: $budget"
+  [[ -n "$dep" ]] && echo "# depends-on: $dep"
+  printf 'cd %q || exit 1\n' "$dir"
+  echo "claude -p \"\$(cat <<'$tag'"
+  printf '%s\n' "$prompt"
+  echo "$tag"
+  echo ")\" --allowedTools '$TOOLS' --max-budget-usd $budget"
+} >"$tmp"
+mv "$tmp" "$Q/$dest/$name"   # the runner globs *.job, so a half-written file is never claimed
+
+echo "$Q/$dest/$name"
+[[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
+exit 0

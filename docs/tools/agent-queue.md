@@ -12,7 +12,7 @@ Run a command at a set time without a live session: a launchd agent wakes every 
 
 ## Why
 
-Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile: in-session cron dies with the session, cloud routines cannot see local worktrees or Chrome, and `tmux send-keys` races with typing and permission prompts. A plain job queue owned by the OS has none of those failure modes. Agent work (`claude -p`, `codex exec`) is just another command a job can run. Phase 1 ships the runner and the push-and-PR script; the headless agent dispatchers and a `/later` enqueue skill are not built yet.
+Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile: in-session cron dies with the session, cloud routines cannot see local worktrees or Chrome, and `tmux send-keys` races with typing and permission prompts. A plain job queue owned by the OS has none of those failure modes. Agent work (`claude -p`, `codex exec`) is just another command a job can run. Phase 1 ships the runner and the push-and-PR script; `later` and the `/inbox` approval skill (Phase 2, `docs/tools/agent-queue-phase2-design.md`) add prompt tasks that Claude Code runs headless; a `codex exec` dispatcher is not built.
 
 ## Pieces
 
@@ -21,6 +21,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-run` | Runs due jobs, one at a time |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs |
+| `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; non-Claude producers land in `inbox/` until approved with `/inbox` |
 
 ## A job
 
@@ -33,6 +34,8 @@ cat > ~/.agent-queue/pending/2026-11-18T21-15_push-prs.job <<'EOF'
 ~/dotfiles/bin/agent-queue-push-prs --apply
 EOF
 ```
+
+A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails.
 
 A job whose time passed while the Mac slept runs on wake. Jobs run one at a time, so a long job delays later ones.
 
