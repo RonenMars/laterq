@@ -21,7 +21,7 @@ Any agent (Codex, Cursor, another Claude session, you) can add a task. Exactly o
 | `bin/later` | The only producer interface: a shell command every agent can call |
 | `bin/agent-queue-run` | Unchanged claim-and-run loop; gains a prompt-task dispatcher |
 | `~/.agent-queue/inbox/` | Holding area for tasks that need your approval (see Trust) |
-| `bin/agent-queue-approve` | Moves an inbox task to `pending/` |
+| `/inbox` skill (`ai-tools/claude/skills/inbox`) | Lists inbox tasks, shows each prompt in full and moves approved ones to `pending/`, rejected ones to `rejected/` |
 
 No MCP server: every agent already runs shell commands, so a CLI is the lowest common interface.
 
@@ -67,7 +67,7 @@ Anything that can enqueue can steer a Claude run with repo access. A prompt-inje
 
 Options:
 
-1. **Inbox approval (recommended).** `later --from <anything but claude-code>` writes to `inbox/`; `agent-queue-approve <name>` moves it to `pending/`. Tasks from Claude Code itself skip the inbox.
+1. **Inbox approval (recommended).** `later --from <anything but claude-code>` writes to `inbox/`; `/inbox` moves an approved task to `pending/`. Tasks from Claude Code itself skip the inbox.
 2. **Direct with strict limits.** Every producer writes to `pending/`; safety rests only on the tool allowlist, budget cap and directory allowlist below.
 
 Common to both:
@@ -87,7 +87,7 @@ Common to both:
 
 1. `later` with `--at`, `--cwd`, `--from`, writing to `pending/` (no inbox yet), and the claude dispatcher header.
 2. Tests in a sandbox: due, future, failing, `depends-on`, a rejected `--cwd`.
-3. Inbox plus `agent-queue-approve`.
+3. Inbox directory; the `/inbox` skill is written (Claude-only, user-invoked, `disable-model-invocation`), but nothing creates inbox files until `later` exists.
 4. One line each in Codex `AGENTS.md`, the Cursor rules and a Claude skill so the agents know the command.
 
 ## Open questions
