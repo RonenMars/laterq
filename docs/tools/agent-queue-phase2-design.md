@@ -8,7 +8,7 @@ summary: "Design for a shared task queue that any agent can add to and only Clau
 
 # Agent queue, phase 2: many producers, one driver
 
-Status: built 2026-11-18 (`bin/later`, `depends-on` in the runner, `/inbox` skill); the per-agent instruction lines (build step 4) and the launchd install are not done. Builds on `docs/tools/agent-queue.md` (the Phase 1 runner and `agent-queue-push-prs`).
+Status: built and installed 2026-11-18 (`bin/later`, `depends-on` in the runner, `/inbox` skill, a shared `later` skill, one instruction line each in Codex and Cursor `AGENTS.md`, and the launchd agent). A `codex exec` dispatcher is not built, because the design has one driver. Builds on `docs/tools/agent-queue.md` (the Phase 1 runner and `agent-queue-push-prs`).
 
 ## Goal
 
@@ -20,7 +20,7 @@ Any agent (Codex, Cursor, another Claude session, you) can add a task. Exactly o
 |---|---|
 | `bin/later` | The only producer interface: a shell command every agent can call |
 | `bin/agent-queue-run` | Unchanged claim-and-run loop; gains a prompt-task dispatcher |
-| `~/.agent-queue/inbox/` | Holding area for tasks that need your approval (see Trust) |
+| `~/.agent-queue/inbox/` | Optional holding area: `later --review` parks a task here until `/inbox` approves it |
 | `/inbox` skill (`ai-tools/claude/skills/inbox`) | Lists inbox tasks, shows each prompt in full and moves approved ones to `pending/`, rejected ones to `rejected/` |
 
 No MCP server: every agent already runs shell commands, so a CLI is the lowest common interface.
@@ -65,19 +65,20 @@ The runner needs no new format: it still runs a script. `depends-on` is the one 
 
 Anything that can enqueue can steer a Claude run with repo access. A prompt-injected Cursor session could queue a harmful task.
 
-Decision: inbox approval (option 1), as built. Option 2 is kept for reference.
+Decision (owner, 2026-11-18): direct enqueue (option 2). Tasks go to `pending/` with no approval; `later --review` and `/inbox` remain for a task you want to read first.
 
 Options:
 
-1. **Inbox approval (built).** `later --from <anything but claude-code>` writes to `inbox/`; `/inbox` moves an approved task to `pending/`. Tasks from Claude Code itself skip the inbox.
-2. **Direct with strict limits.** Every producer writes to `pending/`; safety rests only on the tool allowlist, budget cap and directory allowlist below.
+1. **Inbox approval (available with `--review`).** `later --review` writes the task to `inbox/`; `/inbox` moves an approved task to `pending/`. It cannot be the default per producer: `--from` is a label any agent can type, and a token file would not help because every agent runs as the same user (automated security review, 2026-11-18).
+2. **Direct with strict limits (chosen).** Every producer writes to `pending/`; safety rests only on the tool allowlist, budget cap and directory allowlist below.
 
 Common to both:
 
 - `--cwd` must be under `~/dev/worktrees/` (or another allowlist); `later` rejects anything else.
 - No merge, deploy, `git push --force` or secret reads: the tool allowlist excludes them, and the existing hooks still apply.
 - The push-hours rules apply inside the job as in a normal session; `agent-queue-push-prs` already encodes them.
-- `--from` is not authentication, so inbox approval is the real control.
+- `--from` is not authentication. With direct enqueue, any agent that can run a shell (including a prompt-injected one) can queue a Claude run that edits and commits inside `~/dev/worktrees/`; the limits above bound what it can do, they do not stop it being queued.
+- A run cannot write under `.git/` (so no planted git hooks); `Edit(...)` deny rules cover `Write` as well.
 
 ## What it cannot do
 
@@ -87,17 +88,19 @@ Common to both:
 
 ## Build order
 
-1. `later` with `--at`, `--cwd`, `--from`, writing to `pending/` (no inbox yet), and the claude dispatcher header.
+1. `later` with `--at`, `--cwd`, `--from`, writing to `pending/` and the claude dispatcher header.
 2. Tests in a sandbox: due, future, failing, `depends-on`, a rejected `--cwd`.
 3. Inbox directory; the `/inbox` skill is written (Claude-only, user-invoked, `disable-model-invocation`), but nothing creates inbox files until `later` exists.
 4. One line each in Codex `AGENTS.md`, the Cursor rules and a Claude skill so the agents know the command.
 
 ## Verified
 
-Sandbox, 20 checks passing: `later` routes codex to `inbox/` and claude-code to `pending/`, rejects a `--cwd` outside the worktree root (plain, `..` and symlink escapes), a bad `--from`, `--at`, `--budget` or missing prompt, keeps a prompt containing `$HOME`, backticks, `$(...)` and the word PROMPT unexpanded, and the runner never touches `inbox/`, waits for a missing dependency, runs a job after its dependency, and fails a job whose dependency failed.
+Sandbox, 20 checks passing (before direct enqueue became the default, when `later` routed by `--from`), then 11 more after it (default pending, `--review`, verbatim prompt, deny rule, five rejections, dependency chain): `later` writes the job file, rejects a `--cwd` outside the worktree root (plain, `..` and symlink escapes), a bad `--from`, `--at`, `--budget` or missing prompt, keeps a prompt containing `$HOME`, backticks, `$(...)` and the word PROMPT unexpanded, and the runner never touches `inbox/`, waits for a missing dependency, runs a job after its dependency, and fails a job whose dependency failed.
 One real headless run through the runner (`claude -p`, budget 0.5): the job reached `done/` and the log held the reply, in about 15 seconds.
 
-Not verified: that an off-allowlist tool is denied rather than prompting, `/inbox` itself (no inbox file has gone through it), and commit signing inside a headless run. No mutant check was run.
+Also verified after the final change: `later` writes to `pending/` by default and to `inbox/` with `--review`; a headless run wrote an allowed file and was denied `.git/hooks/pre-commit`; a job queued with `later` ran to `done/` through the installed launchd agent (about 70 seconds from queueing, `claude` works under launchd's minimal PATH).
+
+Not verified: that other off-allowlist tools (for example `Bash(rm ...)`) are denied rather than prompting, `/inbox` itself (no inbox file has gone through it), commit signing inside a headless run. A headless run in a worktree leaves a `.remember/` folder from the Remember plugin hook; keep it out of `git add`. No mutant check was run.
 
 ## Open questions
 

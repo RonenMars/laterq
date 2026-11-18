@@ -21,7 +21,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-run` | Runs due jobs, one at a time |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs |
-| `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; non-Claude producers land in `inbox/` until approved with `/inbox` |
+| `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; tasks run directly; `--review` holds one in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 
 ## A job
 

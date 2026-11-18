@@ -1,14 +1,15 @@
 #!/bin/bash
 # later — queue a Claude Code task from any agent. Claude Code is the only thing that runs it.
 #
-#   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] "<prompt>"
+#   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #
-# Writes a .job into ~/.agent-queue: a producer other than claude-code lands in inbox/ and waits for
-# `/inbox` approval, claude-code's own tasks go straight to pending/. Prints the job path.
+# Writes a .job into ~/.agent-queue/pending/ (no approval step); --review puts it in inbox/ instead,
+# where it waits for `/inbox`. Prints the job path.
 # Design: docs/tools/agent-queue-phase2-design.md.
 #
 # Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd may point).
-# ponytail: --from is a label, not authentication; the inbox is the real control.
+# ponytail: no approval by default (owner's choice, 2026-11-18): any agent that can run a shell can queue a
+# Claude run with edit and commit rights inside ~/dev/worktrees. --from is a label, not authentication.
 # ponytail: the tool allowlist below is fixed; widen it here, not per job.
 
 set -uo pipefail
@@ -17,11 +18,12 @@ export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
 ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Read,Grep,Glob,Edit,Write,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
+DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
 
 die() { echo "later: $*" >&2; exit 2; }
 
-at=; cwd=; from=unknown; dep=; budget=2
+at=; cwd=; from=unknown; dep=; budget=2; dest=pending
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --at) at=${2:-}; shift 2 ;;
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
     --from) from=${2:-}; shift 2 ;;
     --depends-on) dep=${2:-}; shift 2 ;;
     --budget) budget=${2:-}; shift 2 ;;
+    --review) dest=inbox; shift ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) break ;;
@@ -57,7 +60,6 @@ fi
 
 slug=$(printf '%s' "$prompt" | tr -cs 'A-Za-z0-9' '-' | cut -c1-30 | sed 's/^-//; s/-$//')
 name="${stamp}_${slug:-task}-$RANDOM.job"
-if [[ "$from" == claude-code ]]; then dest=pending; else dest=inbox; fi
 mkdir -p "$Q/$dest"
 
 # A heredoc delimiter the prompt cannot contain ends the prompt text exactly.
@@ -74,7 +76,7 @@ tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
   echo "claude -p \"\$(cat <<'$tag'"
   printf '%s\n' "$prompt"
   echo "$tag"
-  echo ")\" --allowedTools '$TOOLS' --max-budget-usd $budget"
+  echo ")\" --allowedTools '$TOOLS' --disallowedTools '$DENY' --max-budget-usd $budget"
 } >"$tmp"
 mv "$tmp" "$Q/$dest/$name"   # the runner globs *.job, so a half-written file is never claimed
 
