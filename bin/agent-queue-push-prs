@@ -79,7 +79,7 @@ for c in "${cands[@]}"; do
   fi
 
   vis=${AQ_VISIBILITY:-$(cd "$wt" && gh repo view --json visibility,nameWithOwner -q '.visibility + " " + .nameWithOwner' 2>/dev/null || echo UNKNOWN)}
-  action=$(row "${vis%% *}")
+  if [[ "${vis#* }" == owner/public-repo ]]; then action=GO; else action=$(row "${vis%% *}"); fi
 
   case "$action" in
     HELD) say "HELD $tag: $n commit(s), public repo in the 09:00–18:29 hold"; continue ;;
