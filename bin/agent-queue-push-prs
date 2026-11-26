@@ -6,7 +6,7 @@
 #   skip   main/master, detached HEAD, a MERGED/CLOSED PR, stacked branches (handle by hand),
 #          a dirty tree when a redate is due
 #   row    PRIVATE/INTERNAL repo or Fri/Sat or Sun–Thu before 09:00 → push as is
-#          PUBLIC/unknown (or owner/private-repo) Sun–Thu 09:00–18:29 → HELD
+#          PUBLIC/unknown Sun–Thu 09:00–18:29 → HELD
 #          same, Sun–Thu from 18:30 → redate first, then push
 #   then   git push -u origin <branch>; gh pr create --fill-first unless a PR is open
 #
@@ -79,7 +79,6 @@ for c in "${cands[@]}"; do
   fi
 
   vis=${AQ_VISIBILITY:-$(cd "$wt" && gh repo view --json visibility,nameWithOwner -q '.visibility + " " + .nameWithOwner' 2>/dev/null || echo UNKNOWN)}
-  [[ "$vis" == *private-repo* ]] && vis=PUBLIC
   action=$(row "${vis%% *}")
 
   case "$action" in

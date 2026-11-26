@@ -46,7 +46,7 @@ A job whose time passed while the Mac slept runs on wake. Jobs run one at a time
 Dry run unless `--apply`. For each branch in `~/dev/worktrees/<repo>/<slug>` with unpushed commits it applies the push-hours table in `ai-tools/claude/CLAUDE.md`:
 
 - private or internal repo, Fri/Sat, or Sun–Thu before 09:00: push as is
-- public or unreadable repo (and `owner/private-repo`), Sun–Thu 09:00–18:29: held
+- public or unreadable repo, Sun–Thu 09:00–18:29: held
 - same, Sun–Thu from 18:30: redate (author and committer date, 10–55 minute gaps, none before 18:30), then push
 
 It then opens the PR with `gh pr create --fill-first`. It skips main/master, a branch whose PR is MERGED or CLOSED, stacked branches, and a dirty tree when a redate is due. It never merges or deploys.
