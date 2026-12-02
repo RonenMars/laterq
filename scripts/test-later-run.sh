@@ -40,5 +40,10 @@ pj=$("$LATER" --cwd "$T/root/r/w" --from codex "say hi"); rc=$?
 check "prompt tasks still queue" '[ $rc = 0 ] && grep -q "claude -p" $pj && ! grep -q "# repo:" $pj'
 check "prompt tasks still need --cwd" 'fails "say hi"'
 
+AL=$T/q/activity.jsonl
+check "--run logs a queued event" 'jq -s -e "map(select(.event == \"queued\" and .repo == \"o/r\" and .pr == \"7\" and .from == \"codex\" and .detail == \"merge-pr\")) | length == 1" $AL >/dev/null'
+check "prompt tasks log a queued event without the prompt" 'jq -s -e "map(select(.event == \"queued\" and (.detail | test(\"prompt task\")))) | length >= 1" $AL >/dev/null && ! grep -q "say hi" $AL'
+check "a refused --run logs nothing" 'n=$(wc -l < $AL); fails --run rm --repo o/r --pr 7; [ "$(wc -l < $AL)" = "$n" ]'
+
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

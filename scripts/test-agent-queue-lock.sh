@@ -43,5 +43,11 @@ check "take defaults to the caller pid when given --pid" '[ -d $D ]'
 "$LOCK" take o/r --pid $SLEEPER; "$LOCK" take o/r2 --pid $$
 check "locks are per repo" '[ -d $T/q/locks/o__r.lock ] && [ -d $T/q/locks/o__r2.lock ]'
 
+AL=$T/q/activity.jsonl
+evs() { jq -r '[.event, .repo, (.job // "-")] | join("|")' $AL; }
+check "take is logged" 'evs | grep -qx "lock-taken|o/r|j1"'
+check "release is logged" 'evs | grep -q "^lock-released|o/r|"'
+check "stale replacement is logged" 'rm -rf $T/q $D; "$LOCK" take o/r --pid $SLEEPER --job a >/dev/null; kill -0 $DEAD 2>/dev/null; printf "pid=%s\njob=x\nstart=y\n" $DEAD > $D/owner; "$LOCK" take o/r --pid $SLEEPER --job b 2>/dev/null; evs | grep -qx "lock-stale|o/r|b"'
+
 echo "agent-queue-lock: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

@@ -43,7 +43,8 @@ done
 gh() { "$GH" "$@"; }
 g() { "$GIT" -C "$wt" "$@"; }
 log() { echo "$(date '+%F %T') $*"; }
-stop() { log "STOP: $*"; exit 1; }
+alog() { "${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}/agent-queue-log" "$@" || true; }   # activity log, best effort
+stop() { log "STOP: $*"; alog stopped --job "merge-pr-$PR" --repo "$REPO" --from "$FROM" --pr "$PR" --detail "$*"; exit 1; }
 notify() {
   if [[ -n "${AGENT_QUEUE_NOTIFY:-}" ]]; then "$AGENT_QUEUE_NOTIFY" "$1"
   else osascript -e "display notification \"$1\" with title \"Agent queue\"" 2>/dev/null || true; fi
@@ -166,6 +167,7 @@ v=$(view) || stop "cannot read the PR"
 [ "$(field .state)" = MERGED ] || stop "merge did not land"
 mc=$(field .mergeCommit.oid)
 log "merged as ${mc:0:7}"
+alog merged --job "merge-pr-$PR" --repo "$REPO" --from "$FROM" --pr "$PR" --sha "$mc"
 
 deadline=$((SECONDS + TIMEOUT))
 while :; do

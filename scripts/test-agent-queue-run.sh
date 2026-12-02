@@ -117,5 +117,44 @@ mkdir -p "$T/q/running"; echo 1 > "$T/q/running/${PAST}_gone.job.pid"
 tick
 check "orphan pid file is removed" '[ ! -e $T/q/running/${PAST}_gone.job.pid ]'
 
+
+# 10. activity log
+logq() { jq -r "select(.job == \"$1\") | [.event, (.repo // \"-\"), (.from // \"-\"), (.detail // \"-\")] | join(\"|\")" "$T/q/activity.jsonl" 2>/dev/null; }
+fresh; HDR=("# from: codex")
+job ${PAST}_ok o/l "true"; job ${PAST}_bad o/m "exit 3"
+tick; wait_for "[ -e $T/q/done/${PAST}_ok.job ] && [ -e $T/q/failed/${PAST}_bad.job ]"; HDR=()
+check "started is logged with repo and from" 'logq ${PAST}_ok.job | grep -qx "started|o/l|codex|-"'
+check "done is logged" 'logq ${PAST}_ok.job | grep -q "^done|o/l|codex|"'
+check "failure is logged with its exit status" 'logq ${PAST}_bad.job | grep -q "^failed|o/m|codex|exit 3"'
+check "a job without a repo logs no repo" 'fresh; job ${PAST}_nr - true; tick; wait_for "[ -e $T/q/done/${PAST}_nr.job ]"; logq ${PAST}_nr.job | grep -q "^done|-|"'
+fresh
+mkdir -p "$T/q/running"; printf '#!/bin/bash\n# repo: o/d\ntrue\n' > "$T/q/running/${PAST}_dead.job"; echo 1 > "$T/q/running/${PAST}_dead.job.pid"
+tick
+check "a dead runner is logged" 'logq ${PAST}_dead.job | grep -q "^failed|o/d|-|runner died"'
+fresh
+mkdir -p "$T/q/failed"; : > "$T/q/failed/${PAST}_dep.job"
+HDR=("# depends-on: ${PAST}_dep.job"); job ${PAST}_child o/c true; HDR=()
+tick
+check "a failed dependency is logged" 'logq ${PAST}_child.job | grep -q "^failed|o/c|-|dependency"'
+
+# 11. monthly archive request: asked once a month, only when old lines exist, approval is the job file
+fresh; mkdir -p "$T/q"
+old=$(date -v-60d +%Y-%m-%dT10:00:00)
+printf '%s\n' "{\"ts\":\"$old\",\"event\":\"done\",\"job\":\"o\"}" > "$T/q/activity.jsonl"
+tick
+check "old entries file one request in inbox/" '[ $(ls $T/q/inbox/*archive-activity*.job 2>/dev/null | wc -l) -eq 1 ]'
+check "the request notifies with the count" 'grep -q "archive activity.*1 line" $T/notes'
+tick
+check "asked only once per month" '[ $(ls $T/q/inbox/*archive-activity*.job | wc -l) -eq 1 ]'
+check "nothing is archived before approval" 'grep -q "\"job\":\"o\"" $T/q/activity.jsonl && [ ! -d $T/q/archive ]'
+check "running the approved job archives" 'bash $T/q/inbox/*archive-activity*.job >/dev/null 2>&1; [ -f $T/q/archive/activity-${old:0:7}.jsonl ]'
+fresh; mkdir -p "$T/q"; printf '%s\n' "{\"ts\":\"$(date +%Y-%m-%dT%H:%M:%S)\",\"event\":\"done\",\"job\":\"n\"}" > "$T/q/activity.jsonl"
+tick
+check "no old entries, no request" '[ -z "$(ls $T/q/inbox 2>/dev/null)" ]'
+fresh; echo "$(date +%Y-%m)" > "$T/q/archive-asked"; mkdir -p "$T/q"
+printf '%s\n' "{\"ts\":\"$old\",\"event\":\"done\",\"job\":\"o\"}" > "$T/q/activity.jsonl"
+tick
+check "already asked this month, no request" '[ -z "$(ls $T/q/inbox 2>/dev/null)" ]'
+
 echo "agent-queue-run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

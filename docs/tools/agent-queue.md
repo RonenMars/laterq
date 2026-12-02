@@ -91,3 +91,17 @@ The repo comes from `-R`/`--repo` for `gh`, otherwise from the `origin` remote o
 The block message names the owner file, and it clears when the job finishes or its process dies.
 `scripts/test-block-risky-bash.sh` covers it (override: `AGENT_QUEUE_LOCK_BIN`), and `scripts/test-agent-queue-push-prs-lock.sh` covers the push script's use of the lock.
 The work-profile copy of the hook (`port-io-work/ai-tools/claude/scripts/block-risky-bash.js`) is a separate file and does not have the rule yet.
+
+## Activity log and daily report
+
+Every script appends one JSON line to `~/.agent-queue/activity.jsonl` through `bin/agent-queue-log` (best effort: a log failure never fails a job).
+Events: `queued`, `started`, `done`, `failed`, `merged`, `stopped`, `pushed`, `lock-taken`, `lock-stale`, `lock-released`.
+`bin/agent-queue-log old` counts lines older than 31 days; `archive` moves them to `archive/activity-<YYYY-MM>.jsonl`.
+The runner only asks (an inbox note, once a month) and never archives by itself.
+
+`bin/agent-queue-report` runs at 20:00 and 23:30 (`com.ronenmars.agent-queue-report`).
+It builds one sentence per finished job and push since `reports/last`, then has `claude -p` mail them through the Gmail connector (tools limited to `ToolSearch` and the send tool, `dontAsk`, budget cap).
+No finished job, no email.
+If the send fails it saves `reports/<date>_<HHMM>.md`, raises a notification and keeps `reports/last`, so the next report covers the same jobs.
+The recipient is `AQ_REPORT_TO`, else the global git email.
+Tests: `scripts/test-agent-queue-log.sh`, `scripts/test-agent-queue-report.sh`.

@@ -77,6 +77,7 @@ check "up-to-date PR merges" '[ $rc = 0 ] && merged'
 check "merge is a squash pinned to the head sha" 'grep -q -- "--squash --match-head-commit $before" $S/margs'
 check "merge does not use --auto or --admin" '! grep -q -e --auto -e --admin $S/margs'
 check "nothing is pushed when up to date" '[ "$(feat_head)" = "$before" ]'
+check "merge is logged with the merge commit" 'jq -s -e "map(select(.event == \"merged\" and .pr == \"7\" and .repo == \"o/r\" and (.sha | length > 6))) | length == 1" $T/q/activity.jsonl >/dev/null'
 check "start alert names the repo and PR" 'grep -q "o/r" $T/notes && grep -q "7" $T/notes'
 check "lock is released" '[ ! -e $T/q/locks/o__r.lock ]'
 
@@ -85,6 +86,8 @@ for case in 'state:.state="CLOSED"' 'draft:.isDraft=true' 'author:.author.login=
   setup; pr_set "${case#*:}"; run_merge; rc=$?
   check "${case%%:*} is refused" '[ $rc = 1 ] && ! merged'
 done
+check "a refusal is logged as stopped with its reason" 'jq -s -e "map(select(.event == \"stopped\" and .pr == \"7\" and (.detail | length > 5))) | length == 1" $T/q/activity.jsonl >/dev/null'
+check "a refusal is not logged as merged" '! grep -q "\"merged\"" $T/q/activity.jsonl'
 
 # --- hours rule
 setup; echo PUBLIC > "$S/vis"; NOW="2 1000" run_merge; rc=$?

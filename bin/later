@@ -95,6 +95,7 @@ if [[ -n "$run" ]]; then
     echo "exec $BIN/agent-queue-$run --repo $repo --pr $pr --from $from"
   } >"$tmp"
   mv "$tmp" "$Q/$dest/$name"
+  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$run" || true
   echo "$Q/$dest/$name"
   exit 0
 fi
@@ -117,6 +118,7 @@ tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
 } >"$tmp"
 mv "$tmp" "$Q/$dest/$name"   # the runner globs *.job, so a half-written file is never claimed
 
+"$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --from "$from" --detail "prompt task, $dest" || true
 echo "$Q/$dest/$name"
 [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
 exit 0

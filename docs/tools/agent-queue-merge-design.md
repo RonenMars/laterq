@@ -8,7 +8,7 @@ summary: "Design for a guarded, queued PR merge script (rebase, wait for CI, squ
 
 # Agent queue: guarded merge job
 
-Status: design; steps 1 to 4 are built: the per-repo runner (`bin/agent-queue-run`), the lock helper (`bin/agent-queue-lock`), the merge script (`bin/agent-queue-merge-pr`) `later --run merge-pr` and the `block-risky-bash.js` lock rule (the push script takes the lock too); the activity log and the daily report are not. Builds on `docs/tools/agent-queue.md` (runner, `agent-queue-push-prs`) and `docs/tools/agent-queue-phase2-design.md` (`later`).
+Status: design; steps 1 to 4 are built: the per-repo runner (`bin/agent-queue-run`), the lock helper (`bin/agent-queue-lock`), the merge script (`bin/agent-queue-merge-pr`) `later --run merge-pr` and the `block-risky-bash.js` lock rule (the push script takes the lock too); the activity log (`bin/agent-queue-log`, written by the runner, `later`, the merge script, the push script and the lock helper) and the daily report (`bin/agent-queue-report`, plist template `LaunchAgents/com.ronenmars.agent-queue-report.plist.tmpl`) are built too. Not yet installed: step 7 (re-render and reload launchd). Builds on `docs/tools/agent-queue.md` (runner, `agent-queue-push-prs`) and `docs/tools/agent-queue-phase2-design.md` (`later`).
 
 ## Why a script, not a prompt
 
@@ -81,7 +81,7 @@ One email a day summarising the queue's work, sent when the day's work is finish
 
 - **When:** at a fixed 20:00 and 23:30 local time, two reports a day. Each report covers the jobs that reached `done/` or `failed/` since the previous report; the 20:00 one covers since 23:30 the night before. If nothing finished in the window, no email is sent. A job still running at report time appears in the next report, not as a partial one.
 - **Content:** a bullet list, one bullet per task completed or failed. Each bullet names the job, says done or failed, and carries at least one sentence of at least 6 words saying what happened, for a failure also why. More words are welcome but each bullet should stay short, about two sentences at most. A header line gives counts: N done, M failed.
-- **How it is built:** a `claude -p` job whose only allowed tools are reading `activity.jsonl` and the Gmail send tool, with the recipient fixed to your own address and a budget cap. A plain shell job cannot send mail: the only sanctioned path is the Gmail connector (`mcp__claude_ai_Gmail__send_message`), and local `mail`, `mailx` and `sendmail` are banned because they silently fail. It follows the `email-me` skill format: HTML body with inline CSS plus a plain-text twin, PRs as full URLs, no secrets.
+- **How it is built:** a `claude -p` job whose only allowed tools are `ToolSearch` and the Gmail send tool (`bin/agent-queue-report` puts the bullets in the prompt, so the job reads no file), with the recipient fixed to your own address and a budget cap. A plain shell job cannot send mail: the only sanctioned path is the Gmail connector (`mcp__claude_ai_Gmail__send_message`), and local `mail`, `mailx` and `sendmail` are banned because they silently fail. It follows the `email-me` skill format: HTML body with inline CSS plus a plain-text twin, PRs as full URLs, no secrets.
 - **Failure of the report itself:** if the email cannot be sent (for example the Gmail connector is not logged in under launchd), the job fails with a macOS notification and writes the report to `~/.agent-queue/reports/<date>.md` so nothing is lost.
 
 ## Per-repo lock

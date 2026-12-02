@@ -28,15 +28,24 @@ notify() {   # AGENT_QUEUE_NOTIFY overrides the notification command (tests)
   if [[ -n "${AGENT_QUEUE_NOTIFY:-}" ]]; then "$AGENT_QUEUE_NOTIFY" "$1"
   else osascript -e "display notification \"$1\" with title \"Agent queue\"" 2>/dev/null || true; fi
 }
+BIN="${AQ_BIN:-$HOME/dotfiles/bin}"
+alog() { "$BIN/agent-queue-log" "$@" || true; }   # activity log, best effort
+repo_of() { local k; k=$(sed -n 's/^# repo: //p' "$1" | head -1); echo "$k"; }
+from_of() { sed -n 's/^# from: //p' "$1" | head -1; }
 key_of() { local k; k=$(sed -n 's/^# repo: //p' "$1" | head -1); echo "${k:-_default}"; }
 
 # Wrapper mode: run one claimed job, then file it.
 if [[ "${1:-}" == --wrap ]]; then
   name=$2; log="$Q/logs/${name%.job}.log"
-  if bash "$Q/running/$name" >"$log" 2>&1; then
+  r=$(repo_of "$Q/running/$name"); f=$(from_of "$Q/running/$name"); t0=$SECONDS
+  alog started --job "$name" --repo "$r" --from "$f"
+  bash "$Q/running/$name" >"$log" 2>&1; rc=$?
+  if [[ $rc -eq 0 ]]; then
     mv "$Q/running/$name" "$Q/done/$name"
+    alog done --job "$name" --repo "$r" --from "$f" --detail "ran $((SECONDS - t0))s"
   else
     mv "$Q/running/$name" "$Q/failed/$name"
+    alog failed --job "$name" --repo "$r" --from "$f" --detail "exit $rc after $((SECONDS - t0))s"
     notify "$name failed — see $log"
   fi
   rm -f "$Q/running/$name.pid"
@@ -54,7 +63,10 @@ for job in "$Q"/running/*.job; do
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     busy+="$(key_of "$job") "; running=$((running + 1))
   else
-    mv "$job" "$Q/failed/$name" 2>/dev/null && notify "$name failed — its runner died, see $Q/logs/${name%.job}.log"
+    mv "$job" "$Q/failed/$name" 2>/dev/null && {
+      alog failed --job "$name" --repo "$(repo_of "$Q/failed/$name")" --from "$(from_of "$Q/failed/$name")" --detail "runner died"
+      notify "$name failed — its runner died, see $Q/logs/${name%.job}.log"
+    }
     rm -f "$job.pid"
   fi
 done
@@ -69,7 +81,10 @@ for job in "$Q"/pending/*.job; do
   [[ "$busy" == *" $key "* ]] && continue
   dep=$(sed -n 's/^# depends-on: //p' "$job" | head -1)
   if [[ -n "$dep" && ! -e "$Q/done/$dep" ]]; then
-    if [[ -e "$Q/failed/$dep" ]]; then mv "$job" "$Q/failed/$name" 2>/dev/null; fi   # a failed dependency fails the job
+    if [[ -e "$Q/failed/$dep" ]]; then   # a failed dependency fails the job
+      mv "$job" "$Q/failed/$name" 2>/dev/null &&
+        alog failed --job "$name" --repo "$(repo_of "$Q/failed/$name")" --from "$(from_of "$Q/failed/$name")" --detail "dependency $dep failed"
+    fi
     continue
   fi
   mv "$job" "$Q/running/$name" 2>/dev/null || continue   # lost the claim to another runner
@@ -78,3 +93,17 @@ for job in "$Q"/pending/*.job; do
   disown
   busy+="$key "; running=$((running + 1))
 done
+
+# Once a month, if the log holds entries older than 31 days, file a request in inbox/; running the job
+# (approval via /inbox) archives them. Nothing is moved before then. Asked at most once per month.
+month=$(date +%Y-%m)
+if [[ "$(cat "$Q/archive-asked" 2>/dev/null)" != "$month" ]]; then
+  echo "$month" > "$Q/archive-asked"
+  n=$("$BIN/agent-queue-log" old 2>/dev/null || echo 0)
+  if [[ "${n:-0}" -gt 0 ]]; then
+    mkdir -p "$Q/inbox"
+    f="$Q/inbox/$(date +%Y-%m-%dT%H-%M)_archive-activity-$RANDOM.job"
+    printf '#!/bin/bash\n# from: agent-queue-run\n# queued: %s\nexec %s/agent-queue-log archive\n' "$(date +%Y-%m-%dT%H:%M)" "$BIN" > "$f"
+    notify "archive activity entries older than 31 days: $n lines — approve with /inbox"
+  fi
+fi

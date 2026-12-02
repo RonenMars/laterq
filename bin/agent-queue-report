@@ -1,0 +1,81 @@
+#!/bin/bash
+# agent-queue-report — email what the queue did since the previous report (launchd: 20:00 and 23:30).
+#
+# Reads ~/.agent-queue/activity.jsonl for events newer than reports/last, builds one bullet per finished
+# job (done or failed) and per push, and has `claude -p` send them through the Gmail connector. No bullets,
+# no email. On success reports/last moves to now. If the send fails (connector logged out, claude error,
+# no "SENT" reply) the bullets are saved to reports/<date>_<HHMM>.md, a notification is raised, exit 1,
+# and reports/last stays put so the next report covers the same jobs.
+#
+# The claude job may use only ToolSearch and the Gmail send tool; the events are in its prompt, so it reads
+# no file. Recipient: AQ_REPORT_TO, else git's global user.email. Event text is data from our own scripts;
+# even a hostile line can at worst change the body of a mail to that one address.
+# Design: docs/tools/agent-queue-merge-design.md.
+#
+# Test overrides: AGENT_QUEUE_DIR, AGENT_QUEUE_NOTIFY, AQ_CLAUDE, AQ_REPORT_TO.
+# ponytail: a job that finishes in the second between "now" and the next report may be missed or doubled
+# at the boundary; ts has one-second resolution.
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+A="$Q/activity.jsonl"
+CLAUDE="${AQ_CLAUDE:-claude}"
+TO="${AQ_REPORT_TO:-$(git config --global user.email 2>/dev/null)}"
+TOOLS='ToolSearch,mcp__claude_ai_Gmail__send_message'
+BUDGET=1
+
+notify() {
+  if [[ -n "${AGENT_QUEUE_NOTIFY:-}" ]]; then "$AGENT_QUEUE_NOTIFY" "$1"
+  else osascript -e "display notification \"$1\" with title \"Agent queue\"" 2>/dev/null || true; fi
+}
+
+[[ -n "$TO" ]] || { echo "agent-queue-report: no recipient (set AQ_REPORT_TO)" >&2; exit 1; }
+mkdir -p "$Q/reports"
+now=$(date +%Y-%m-%dT%H:%M:%S)
+since=$(cat "$Q/reports/last" 2>/dev/null || date -v-24H +%Y-%m-%dT%H:%M:%S)
+
+bullets=$([[ -f "$A" ]] && jq -rs --arg since "$since" --arg until "$now" '
+  def short: (.job // "-") | sub("^[0-9T-]+_"; "") | sub("\\.job$"; "");
+  map(select(.ts > $since and .ts <= $until)) as $w
+  | $w[] | select(.event == "done" or .event == "failed" or .event == "pushed") as $e
+  | ($w | map(select(.event == "started" and .job == $e.job)) | first.ts // null) as $t0
+  | ($w | map(select($t0 != null and .repo == ($e.repo // "-") and .ts >= $t0 and .ts <= $e.ts and .event == (if $e.event == "done" then "merged" else "stopped" end))) | last) as $x
+  | if $e.event == "done" then
+      "done\tJob \($e | short) for \($e.repo // "no repo"), queued by \($e.from // "an unknown source"), finished successfully (\($e.detail // "no detail"))."
+      + (if $x then " It merged PR \($x.pr) as \(($x.sha // "?")[0:7])." else "" end)
+    elif $e.event == "failed" then
+      "failed\tJob \($e | short) for \($e.repo // "no repo"), queued by \($e.from // "an unknown source"), failed (\($e.detail // "no detail"))."
+      + (if $x then " It stopped because: \($x.detail)." else "" end)
+    else
+      "push\t\($e.job // "push-prs") pushed \($e.detail // "a branch") to \($e.repo // "a repo")."
+    end' "$A" 2>/dev/null)
+
+if [[ -z "$bullets" ]]; then echo "$now" > "$Q/reports/last"; exit 0; fi
+
+nd=$(grep -c '^done' <<<"$bullets"); nf=$(grep -c '^failed' <<<"$bullets")
+header="Agent queue report: $nd done, $nf failed"
+list=$(cut -f2- <<<"$bullets" | sed 's/^/- /')
+body="$header"$'\n\n'"$list"
+
+prompt="Send one email with the Gmail connector (load mcp__claude_ai_Gmail__send_message with ToolSearch first).
+To: $TO
+Subject: Agent queue report $(date +%F) $(date +%H:%M) - $nd done, $nf failed
+Send an HTML body with inline CSS (a heading, then each bullet as a list item) and a plain-text twin with no Markdown.
+Use exactly the text between the markers, bullet for bullet, and add nothing.
+----- BEGIN -----
+$body
+----- END -----
+When the send tool returns a message id, reply with exactly: SENT <message id>
+If anything fails, reply with one line starting with FAILED."
+
+out=$("$CLAUDE" -p "$prompt" --allowedTools "$TOOLS" --permission-mode dontAsk --max-budget-usd "$BUDGET" </dev/null 2>&1); rc=$?
+if [[ $rc -eq 0 && "$out" == SENT* ]]; then
+  echo "$now" > "$Q/reports/last"
+  exit 0
+fi
+f="$Q/reports/$(date +%F_%H%M).md"
+printf '%s\n' "$body" > "$f"
+notify "the queue report was not sent — saved to $f"
+exit 1

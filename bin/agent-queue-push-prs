@@ -26,6 +26,7 @@ hm=$((10#$(date -r "$NOW" +%H%M)))
 floor=$(date -j -f '%Y-%m-%d %H:%M' "$(date -r "$NOW" +%Y-%m-%d) 18:30" +%s)
 
 say() { echo "$*"; }
+alog() { "${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}/agent-queue-log" "$@" || true; }   # activity log, best effort
 
 # Per-repo lock shared with the queue's merge jobs (bin/agent-queue-lock).
 LOCK="${AQ_LOCK_BIN:-$HOME/dotfiles/bin/agent-queue-lock}"
@@ -92,7 +93,8 @@ push_one() {
   fi
 
   report=$(git -C "$wt" log --format='  %h %cI %s' "$base..HEAD")   # before the push moves the upstream
-  if ! git -C "$wt" push -q -u origin "$br"; then say "FAIL $tag: push rejected"; return; fi
+  if ! git -C "$wt" push -q -u origin "$br"; then say "FAIL $tag: push rejected"; alog failed --job push-prs --repo "$lr" --detail "push of $br rejected"; return; fi
+  alog pushed --job push-prs --repo "$lr" --detail "$br, $n commit(s)"
   if [[ "$state" != OPEN ]]; then
     (cd "$wt" && gh pr create --fill-first --head "$br") || say "FAIL $tag: pushed, but gh pr create failed"
   fi

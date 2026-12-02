@@ -34,6 +34,7 @@ done
 dir="$Q/locks/${repo/\//__}.lock"
 owner_pid() { sed -n 's/^pid=//p' "$dir/owner" 2>/dev/null | head -1; }
 alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+alog() { "${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}/agent-queue-log" "$@" || true; }   # activity log, best effort
 
 case $cmd in
   take)
@@ -41,12 +42,12 @@ case $cmd in
     deadline=$(( $(date +%s) + timeout ))
     while :; do
       if mkdir "$dir" 2>/dev/null; then
-        printf 'pid=%s\njob=%s\nstart=%s\n' "$pid" "$job" "$(date +%FT%T)" > "$dir/owner"; exit 0
+        printf 'pid=%s\njob=%s\nstart=%s\n' "$pid" "$job" "$(date +%FT%T)" > "$dir/owner"; alog lock-taken --repo "$repo" --job "$job" --detail "pid $pid"; exit 0
       fi
       op=$(owner_pid)
-      if [ "$op" = "$pid" ]; then printf 'pid=%s\njob=%s\nstart=%s\n' "$pid" "$job" "$(date +%FT%T)" > "$dir/owner"; exit 0; fi
+      if [ "$op" = "$pid" ]; then printf 'pid=%s\njob=%s\nstart=%s\n' "$pid" "$job" "$(date +%FT%T)" > "$dir/owner"; alog lock-taken --repo "$repo" --job "$job" --detail "pid $pid"; exit 0; fi
       if [ -n "$op" ] && ! alive "$op"; then
-        echo "stale lock on $repo (pid $op gone), replacing" >&2; rm -rf "$dir"; continue
+        echo "stale lock on $repo (pid $op gone), replacing" >&2; alog lock-stale --repo "$repo" --job "$job" --detail "replaced dead pid $op"; rm -rf "$dir"; continue
       fi
       [ "$(date +%s)" -ge "$deadline" ] && { echo "lock on $repo held by pid ${op:-?}, gave up" >&2; exit 1; }
       sleep "$POLL"
@@ -54,7 +55,7 @@ case $cmd in
   release)
     [ -d "$dir" ] || exit 0
     [ "$(owner_pid)" = "$pid" ] || { echo "lock on $repo is not held by pid $pid" >&2; exit 1; }
-    rm -rf "$dir" ;;
+    rm -rf "$dir"; alog lock-released --repo "$repo" --job "$job" --detail "pid $pid" ;;
   status)
     op=$(owner_pid); alive "$op" || exit 1
     cat "$dir/owner" ;;

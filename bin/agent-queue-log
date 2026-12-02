@@ -1,0 +1,63 @@
+#!/bin/bash
+# agent-queue-log — append one event to ~/.agent-queue/activity.jsonl, or archive old events.
+#
+#   agent-queue-log <event> [--job NAME] [--repo OWNER/NAME] [--from WHO] [--detail TEXT] [--pr N] [--sha SHA]
+#   agent-queue-log old       print how many lines are older than 31 days
+#   agent-queue-log archive   move those lines to archive/activity-<YYYY-MM>.jsonl (by the line's own month)
+#
+# One JSON object per line with a local-time ts. Logging is best effort: a write failure never fails the
+# caller (exit 0); only a usage error exits 2. Never pass secrets or prompt text.
+# Design: docs/tools/agent-queue-merge-design.md.
+#
+# ponytail: the append is a single small >> write, so parallel writers do not interleave. archive rewrites
+# the file, so a line appended in that millisecond window is lost; it runs once a month, after approval.
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+A="$Q/activity.jsonl"
+KEEP_DAYS=31
+
+cutoff() { date -v-${KEEP_DAYS}d +%Y-%m-%dT%H:%M:%S; }
+
+# ts of every old line, in file order: "<line number> <month>"
+old_lines() {
+  [ -f "$A" ] || return 0
+  local c n=0 ts; c=$(cutoff)
+  while IFS= read -r line; do
+    n=$((n + 1))
+    ts=$(printf '%s' "$line" | jq -r '.ts // empty' 2>/dev/null) || continue
+    [ -n "$ts" ] && [[ "$ts" < "$c" ]] && echo "$n ${ts:0:7}"
+  done < "$A"
+}
+
+case "${1:-}" in
+  "") echo "usage: agent-queue-log <event> [--job N] [--repo R] [--from W] [--detail T] [--pr N] [--sha S] | old | archive" >&2; exit 2 ;;
+  old) old_lines | wc -l | tr -d ' '; exit 0 ;;
+  archive)
+    [ -f "$A" ] || exit 0
+    idx=$(old_lines); [ -n "$idx" ] || { echo 0; exit 0; }
+    mkdir -p "$Q/archive" || exit 0
+    while read -r n month; do sed -n "${n}p" "$A" >> "$Q/archive/activity-$month.jsonl"; done <<<"$idx"
+    nums=$(printf '%s\n' "$idx" | awk '{print $1 "d"}' | paste -sd';' -)
+    sed "$nums" "$A" > "$A.tmp" && mv "$A.tmp" "$A"
+    printf '%s\n' "$idx" | wc -l | tr -d ' '
+    exit 0 ;;
+esac
+
+event=$1; shift
+job= repo= from= detail= pr= sha=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --job) job=${2:-} ;; --repo) repo=${2:-} ;; --from) from=${2:-} ;;
+    --detail) detail=${2:-} ;; --pr) pr=${2:-} ;; --sha) sha=${2:-} ;;
+    *) echo "agent-queue-log: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+
+line=$(jq -nc --arg ts "$(date +%Y-%m-%dT%H:%M:%S)" --arg event "$event" --arg job "$job" --arg repo "$repo" \
+  --arg from "$from" --arg detail "$detail" --arg pr "$pr" --arg sha "$sha" \
+  '{ts: $ts, event: $event} + ({job: $job, repo: $repo, from: $from, detail: $detail, pr: $pr, sha: $sha} | with_entries(select(.value != "")))') || exit 0
+mkdir -p "$Q" 2>/dev/null && printf '%s\n' "$line" >> "$A" 2>/dev/null
+exit 0

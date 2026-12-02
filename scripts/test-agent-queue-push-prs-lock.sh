@@ -35,6 +35,7 @@ out=$("$PUSH" --apply 2>&1)
 check "free lock: branch pushed" 'remote_has'
 check "free lock: lock released" '! "$LOCKBIN" status o/r >/dev/null'
 check "free lock: take then release, in that order" '[ "$(tail -2 $T/calls | tr "\n" ,)" = "take o/r,release o/r," ]'
+check "the push is logged" 'jq -s -e "map(select(.event == \"pushed\" and .repo == \"o/r\" and (.detail | test(\"feat/x\")))) | length == 1" $T/q/activity.jsonl >/dev/null'
 check "dry run takes no lock and pushes nothing" '$G -C "$T/o/r.git" branch -D feat/x >/dev/null; "$PUSH" >/dev/null 2>&1; ! remote_has && ! "$LOCKBIN" status o/r >/dev/null'
 
 echo "push-prs lock: $PASS passed, $FAIL failed"
