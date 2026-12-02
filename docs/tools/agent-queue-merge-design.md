@@ -157,4 +157,4 @@ Per the specced-work rule: failing tests first, then implement, then break each 
 4. Resolved: a macOS notification at start; no per-merge email; the activity log plus a daily email report instead.
 5. Resolved: build order is the runner change first as its own change, then the merge script and the lock helper, then the hook rule, then the activity log writers and the daily report.
 6. Resolved: a fixed time, twice a day, 20:00 and 23:30.
-7. The report needs the Gmail connector to be logged in when launchd runs it. This is unverified; the first report doubles as the test.
+7. Resolved 2026-12-02: a one-off launchd job ran `claude -p` with only `ToolSearch` and `mcp__claude_ai_Gmail__send_message` allowed and sent an email in 11 seconds (message id `1a237d4f960564af`); the mail arrived at 19:37. Not tested: after a reboot, a long sleep or token expiry, which is what the macOS-notification-plus-saved-report fallback covers.
