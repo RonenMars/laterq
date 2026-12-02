@@ -24,6 +24,8 @@ The script is a plain shell job: the runner already runs any `.job` file.
 | Waiting for CI | The job blocks and polls, with a timeout derived per repo from CI history (below). |
 | Concurrency | One merge pipeline per repo at a time, enforced by a lock file. |
 | Scope now | This design only. |
+| Cached CI average | Recomputed when the stats file is older than 45 days. |
+| Lock for interactive sessions | The `block-risky-bash.js` rule is built together with the script, not later. |
 
 Consequences worth knowing:
 
@@ -67,7 +69,7 @@ The wait for CI must outlast a normal run but not hang on a stuck one, and runti
   {"repo": "owner/name", "avgSeconds": 412, "samples": 38, "windowDays": 45, "computedAt": "2026-12-02T18:40:00+02:00"}
   ```
 
-- **Later merges in the same repo:** read the file and reuse `avgSeconds`; no query.
+- **Later merges in the same repo:** read the file and reuse `avgSeconds`; no query. If `computedAt` is more than 45 days old, recompute and overwrite it first.
 - **Timeout value:** `max(avgSeconds * 2, 600)` seconds. The factor of 2 and the 10-minute floor are my choice, since "use the average" alone would time out roughly half of all healthy runs. Adjust in the open questions below.
 - **No usable history** (fewer than 5 samples, or no Actions): use a fixed 20-minute timeout and do not write the file.
 - The same timeout covers the second wait, for CI on the base branch after the merge.
@@ -110,6 +112,6 @@ Per the specced-work rule: failing tests first, then implement, then break each 
 ## Open questions
 
 1. Timeout formula: `max(2 × average, 10 minutes)` is my default. Say if you want 1.5× or a different floor or cap.
-2. Should the cached average be recomputed once the file is older than 45 days, or reused until deleted? The design above reuses it forever, as asked.
-3. Lock enforcement for interactive sessions needs a hook change in `block-risky-bash.js`. Build it together with the script, or later?
+2. Resolved: recompute once the file is older than 45 days.
+3. Resolved: the `block-risky-bash.js` lock rule is built together with the script.
 4. Because queueing is the approval and `--from` is unauthenticated, do you want the script to log a notification when it starts, so a merge you did not queue is at least visible as it happens?
