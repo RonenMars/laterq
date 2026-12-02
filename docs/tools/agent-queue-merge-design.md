@@ -28,7 +28,9 @@ The script is a plain shell job: the runner already runs any `.job` file.
 | CI timeout | `max(2 x average, 10 min)`, as first proposed. |
 | Runner concurrency | Per-repo: jobs for different repos run at the same time; jobs for one repo run one at a time (section below). |
 | Force-push guards | The PR author must be `RonenMars`, the PR head must be in the same repo (no fork), and the force-with-lease target is never the base branch. |
-| Start alert | A macOS notification and an email when a merge job starts (email path unresolved, see Open questions). |
+| Start alert | A macOS notification when a merge job starts. No per-merge email. |
+| Source of truth | Every queue and agent action appends to one activity log (section below). Cleaned once a month, only after your approval. |
+| Daily report | One email at the end of each day's queued work: a bullet per task, each with at least one sentence of at least 6 words (section below). |
 | Lock for interactive sessions | The `block-risky-bash.js` rule is built together with the script, not later. |
 
 Consequences worth knowing:
@@ -62,6 +64,25 @@ The runner changes to run jobs for different repos in parallel and keep jobs for
 - The launchd plist gains `AbandonProcessGroup`, otherwise launchd kills the background jobs when the 60-second runner exits.
 
 This runner key and the repo lock below are different: the key orders queued jobs, the repo lock also stops interactive sessions and the push script.
+
+## Activity log
+
+All queue and agent actions append to one file, `~/.agent-queue/activity.jsonl`, one JSON object per line.
+It is the source of truth: the daily report and any "what happened" question read it, never the `done/` and `failed/` folders or the per-job logs alone.
+
+- Writers: the runner (claim, start, finish, fail, stale-pid recovery), `later` (queued, with `--from`), `agent-queue-merge-pr` (each procedure step and its outcome), `agent-queue-push-prs`, and the repo-lock helper (taken, waited, released, stale replaced).
+- Fields: `ts`, `job`, `repo`, `from`, `event`, `detail`, plus `sha` or `pr` where relevant.
+- Appends are single `printf '%s\n' >>` writes of one line, which stay whole for lines this small, so parallel jobs cannot interleave a line. Secrets and prompt bodies are never logged.
+- **Monthly cleanup, after approval only.** On the first tick of a month the runner raises a macOS notification and files a request in `inbox/` ("archive activity entries older than 31 days: N lines"). Nothing is deleted or moved until you approve it in `/inbox`; approval moves the old lines to `~/.agent-queue/archive/activity-<YYYY-MM>.jsonl` rather than deleting them. Until approved, the log just keeps growing.
+
+## Daily report
+
+One email a day summarising the queue's work, sent when the day's work is finished.
+
+- **When:** the first tick on which no job is running and no job whose time has already passed is waiting, after at least one job reached `done/` or `failed/` that day. Jobs scheduled for later in the day or tomorrow do not hold it back. If more jobs finish after the email went out, they appear in the next day's report.
+- **Content:** a bullet list, one bullet per task completed or failed. Each bullet names the job, says done or failed, and carries at least one sentence of at least 6 words saying what happened, for a failure also why. More words are welcome but each bullet should stay short, about two sentences at most. A header line gives counts: N done, M failed.
+- **How it is built:** a `claude -p` job whose only allowed tools are reading `activity.jsonl` and the Gmail send tool, with the recipient fixed to your own address and a budget cap. A plain shell job cannot send mail: the only sanctioned path is the Gmail connector (`mcp__claude_ai_Gmail__send_message`), and local `mail`, `mailx` and `sendmail` are banned because they silently fail. It follows the `email-me` skill format: HTML body with inline CSS plus a plain-text twin, PRs as full URLs, no secrets.
+- **Failure of the report itself:** if the email cannot be sent (for example the Gmail connector is not logged in under launchd), the job fails with a macOS notification and writes the report to `~/.agent-queue/reports/<date>.md` so nothing is lost.
 
 ## Per-repo lock
 
@@ -97,7 +118,7 @@ The wait for CI must outlast a normal run but not hang on a stuck one, and runti
 
 Every step that fails stops the job, files it under `failed/`, raises a macOS notification and releases the lock. Nothing is retried silently.
 
-1. **Validate, lock, announce.** Check arguments, take the repo lock, load or compute the CI timeout, then send the start alert: a macOS notification naming the repo, PR number and `--from` label, and an email with the same text.
+1. **Validate, lock, announce.** Check arguments, take the repo lock, load or compute the CI timeout, then send the start alert, a macOS notification naming the repo, PR number and `--from` label, and log a `start` event.
 2. **Read the PR, fresh.** `gh pr view <n> --repo <r> --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable`, fetched individually (bulk `mergeable` returns `UNKNOWN`). Require `state == OPEN`, not a draft, `author.login == RonenMars`, and `isCrossRepository == false`. Refuse if the head branch equals the base branch.
 3. **Hours rule.** `gh repo view --json visibility`: PRIVATE or INTERNAL, or `owner/public-repo`, has no hours. A public repo, or one whose visibility cannot be read, is held Sun–Thu 09:00–18:29 and the job fails with "held" rather than waiting. Merging and the rebase push both count.
 4. **Find the worktree.** A worktree of the repo under `~/dev/worktrees/<repo>/` whose branch equals `headRefName`. If none exists, fail; the script never creates one and never touches the main checkout. Every git command is `git -C <worktree>`. A dirty tree fails.
@@ -133,5 +154,7 @@ Per the specced-work rule: failing tests first, then implement, then break each 
 1. Timeout formula: `max(2 × average, 10 minutes)` is my default. Say if you want 1.5× or a different floor or cap.
 2. Resolved: recompute once the file is older than 45 days.
 3. Resolved: the `block-risky-bash.js` lock rule is built together with the script.
-4. Resolved: send a start alert by macOS notification and email. The email is unresolved: the only sanctioned path is the claude.ai Gmail connector (`mcp__claude_ai_Gmail__send_message`), which exists only inside a Claude session, and local `mail`, `mailx` and `sendmail` are banned because they silently fail. A plain shell job cannot call the connector. Options: (a) the job runs a small `claude -p` step whose allowlist is only the Gmail send tool and whose recipient is fixed to your own address; (b) drop the email and keep the notification. Pick one before building.
-5. The runner change (per-repo concurrency, pid files, `AbandonProcessGroup`) is a bigger change than the merge script itself. Build it first and ship it separately, or in the same change?
+4. Resolved: a macOS notification at start; no per-merge email; the activity log plus a daily email report instead.
+5. Resolved: build order is the runner change first as its own change, then the merge script and the lock helper, then the hook rule, then the activity log writers and the daily report.
+6. Does "the end of every daily later-tasks completion" mean the quiet-queue rule in "Daily report", or a fixed time of day?
+7. The report needs the Gmail connector to be logged in when launchd runs it. This is unverified; the first report doubles as the test.
