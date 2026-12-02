@@ -20,7 +20,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 |---|---|
 | `bin/agent-queue-run` | Runs due jobs in the background, one at a time per repo key, at most 3 at once |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
-| `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs |
+| `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run) |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
 | `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; tasks run directly; `--review` holds one in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
@@ -83,3 +83,11 @@ It waits for CI up to `max(2 x average CI time, 10 min)`; the average comes from
 Every refusal logs `STOP: <reason>` and exits 1, which files the job under `failed/` with a notification.
 It never resolves conflicts, retries CI or reverts a merge; red CI on the base branch after the merge fails the job and leaves the merge in place.
 Not verified in a sandbox: real `gh` against GitHub, and commit signing under launchd.
+
+### The lock and interactive sessions
+
+`ai-tools/claude/scripts/block-risky-bash.js` blocks `git push` and `gh pr merge` in a Claude Code session while a live process holds that repo's lock (`agent-queue-lock status <owner/name>` exits 0).
+The repo comes from `-R`/`--repo` for `gh`, otherwise from the `origin` remote of `-C <dir>` or the working directory; any failure to tell the repo, or a missing lock helper, lets the command through.
+The block message names the owner file, and it clears when the job finishes or its process dies.
+`scripts/test-block-risky-bash.sh` covers it (override: `AGENT_QUEUE_LOCK_BIN`), and `scripts/test-agent-queue-push-prs-lock.sh` covers the push script's use of the lock.
+The work-profile copy of the hook (`port-io-work/ai-tools/claude/scripts/block-risky-bash.js`) is a separate file and does not have the rule yet.

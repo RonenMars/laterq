@@ -8,7 +8,7 @@ summary: "Design for a guarded, queued PR merge script (rebase, wait for CI, squ
 
 # Agent queue: guarded merge job
 
-Status: design; steps 1 to 3 are built: the per-repo runner (`bin/agent-queue-run`), the lock helper (`bin/agent-queue-lock`), the merge script (`bin/agent-queue-merge-pr`) and `later --run merge-pr`; the hook rule, the activity log and the daily report are not. Builds on `docs/tools/agent-queue.md` (runner, `agent-queue-push-prs`) and `docs/tools/agent-queue-phase2-design.md` (`later`).
+Status: design; steps 1 to 4 are built: the per-repo runner (`bin/agent-queue-run`), the lock helper (`bin/agent-queue-lock`), the merge script (`bin/agent-queue-merge-pr`) `later --run merge-pr` and the `block-risky-bash.js` lock rule (the push script takes the lock too); the activity log and the daily report are not. Builds on `docs/tools/agent-queue.md` (runner, `agent-queue-push-prs`) and `docs/tools/agent-queue-phase2-design.md` (`later`).
 
 ## Why a script, not a prompt
 
