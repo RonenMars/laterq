@@ -25,13 +25,17 @@ The script is a plain shell job: the runner already runs any `.job` file.
 | Concurrency | One merge pipeline per repo at a time, enforced by a lock file. |
 | Scope now | This design only. |
 | Cached CI average | Recomputed when the stats file is older than 45 days. |
+| CI timeout | `max(2 x average, 10 min)`, as first proposed. |
+| Runner concurrency | Per-repo: jobs for different repos run at the same time; jobs for one repo run one at a time (section below). |
+| Force-push guards | The PR author must be `RonenMars`, the PR head must be in the same repo (no fork), and the force-with-lease target is never the base branch. |
+| Start alert | A macOS notification and an email when a merge job starts (email path unresolved, see Open questions). |
 | Lock for interactive sessions | The `block-risky-bash.js` rule is built together with the script, not later. |
 
 Consequences worth knowing:
 
 - `--from` is a label, not authentication, so any agent that can run a shell can queue a merge. The script must therefore take the repo and PR number as literal, regex-validated arguments and log who queued it.
-- The runner is serial, so a job that waits 20 minutes for CI delays every other queued job, in every repo, for those 20 minutes. This also exceeds the global "stop and report past ~4 minutes" rule; the blocking wait is the accepted exception for queued jobs only.
-- The global rules say never `--force`. A rebased PR branch cannot be pushed without it, so this design makes one scoped exception: `--force-with-lease=<head>:<sha>` on the PR's own head branch, never the base branch, only after confirming the PR is still OPEN.
+- A job that waits 20 minutes for CI holds its repo for those 20 minutes. With the per-repo runner below, other repos keep moving. The wait also exceeds the global "stop and report past ~4 minutes" rule; the blocking wait is the accepted exception for queued jobs only.
+- The global rules say never `--force`. A rebased PR branch cannot be pushed without it, so this design makes one scoped exception: `--force-with-lease=<head>:<sha>` on the PR's own head branch, only after confirming the PR is still OPEN. The guards in the table above limit it to your own same-repo PR branches. A queued `claude -p` run still cannot push or force-push at all; the merge script is the only force-push path, and an agent reaches it only by queueing a merge job.
 
 ## Entry point
 
@@ -43,6 +47,21 @@ later --run merge-pr --repo <owner/name> --pr <number> [--at HH:MM] [--depends-o
 It writes a job whose body is `~/dotfiles/bin/agent-queue-merge-pr --repo <owner/name> --pr <number>`.
 `--repo` must match `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$` and `--pr` must be digits.
 To merge several PRs, queue one job each and chain them with `--depends-on` in dependency order; the runner then merges them one after another.
+
+## Runner: per-repo concurrency
+
+Today `bin/agent-queue-run` is one serial loop across every repo, so a merge waiting on CI would hold up all of them.
+The runner changes to run jobs for different repos in parallel and keep jobs for one repo strictly in order.
+
+- Each job gets a key. `later --run` writes a `# repo: <owner/name>` header and that is the key; a job without one (the `claude -p` prompt tasks) uses the key `_default`, so those still run one at a time, as they do now.
+- A tick launches every due, unblocked job in the background, but never a job whose key already has a job in `running/`.
+- A background wrapper runs the job, writes `running/<name>.pid`, then moves the job to `done/` or `failed/` and raises the failure notification, exactly as the loop does today.
+- A job left in `running/` by a crash or reboot has a dead pid: the next tick treats that as failed and frees the key, so one crash cannot block a repo forever.
+- A global cap of 3 parallel jobs (my default) bounds load and spend.
+- `depends-on` keeps its meaning. Within one key, jobs are claimed in timestamp order.
+- The launchd plist gains `AbandonProcessGroup`, otherwise launchd kills the background jobs when the 60-second runner exits.
+
+This runner key and the repo lock below are different: the key orders queued jobs, the repo lock also stops interactive sessions and the push script.
 
 ## Per-repo lock
 
@@ -78,8 +97,8 @@ The wait for CI must outlast a normal run but not hang on a stuck one, and runti
 
 Every step that fails stops the job, files it under `failed/`, raises a macOS notification and releases the lock. Nothing is retried silently.
 
-1. **Validate and lock.** Check arguments, take the repo lock, load or compute the CI timeout.
-2. **Read the PR, fresh.** `gh pr view <n> --repo <r> --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable`, fetched individually (bulk `mergeable` returns `UNKNOWN`). Require `state == OPEN` and not a draft.
+1. **Validate, lock, announce.** Check arguments, take the repo lock, load or compute the CI timeout, then send the start alert: a macOS notification naming the repo, PR number and `--from` label, and an email with the same text.
+2. **Read the PR, fresh.** `gh pr view <n> --repo <r> --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable`, fetched individually (bulk `mergeable` returns `UNKNOWN`). Require `state == OPEN`, not a draft, `author.login == RonenMars`, and `isCrossRepository == false`. Refuse if the head branch equals the base branch.
 3. **Hours rule.** `gh repo view --json visibility`: PRIVATE or INTERNAL, or `owner/public-repo`, has no hours. A public repo, or one whose visibility cannot be read, is held Sun–Thu 09:00–18:29 and the job fails with "held" rather than waiting. Merging and the rebase push both count.
 4. **Find the worktree.** A worktree of the repo under `~/dev/worktrees/<repo>/` whose branch equals `headRefName`. If none exists, fail; the script never creates one and never touches the main checkout. Every git command is `git -C <worktree>`. A dirty tree fails.
 5. **Bring the branch up to date.** If `mergeStateStatus` is `BEHIND` (or the base moved):
@@ -114,4 +133,5 @@ Per the specced-work rule: failing tests first, then implement, then break each 
 1. Timeout formula: `max(2 × average, 10 minutes)` is my default. Say if you want 1.5× or a different floor or cap.
 2. Resolved: recompute once the file is older than 45 days.
 3. Resolved: the `block-risky-bash.js` lock rule is built together with the script.
-4. Because queueing is the approval and `--from` is unauthenticated, do you want the script to log a notification when it starts, so a merge you did not queue is at least visible as it happens?
+4. Resolved: send a start alert by macOS notification and email. The email is unresolved: the only sanctioned path is the claude.ai Gmail connector (`mcp__claude_ai_Gmail__send_message`), which exists only inside a Claude session, and local `mail`, `mailx` and `sendmail` are banned because they silently fail. A plain shell job cannot call the connector. Options: (a) the job runs a small `claude -p` step whose allowlist is only the Gmail send tool and whose recipient is fixed to your own address; (b) drop the email and keep the notification. Pick one before building.
+5. The runner change (per-repo concurrency, pid files, `AbandonProcessGroup`) is a bigger change than the merge script itself. Build it first and ship it separately, or in the same change?
