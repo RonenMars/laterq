@@ -2,39 +2,79 @@
 # agent-queue-run — run due jobs from ~/.agent-queue/pending (launchd calls this every 60s).
 #
 # A job is one shell script named <YYYY-MM-DDTHH-MM>_<slug>.job (local time). When the stamp is
-# due, the runner claims it with an atomic mv (no lock needed), runs it, and files it under
+# due, the runner claims it with an atomic mv, runs it in the background, and files it under
 # done/ or failed/ with its output in logs/. A failure raises a macOS notification.
 # A job with a "# depends-on: <job name>" line waits until that job is in done/, and goes to
 # failed/ if the dependency did.
 #
-# ponytail: jobs run one at a time, so a long agent run delays later jobs; background them
-# (and set AbandonProcessGroup in the plist) if that bites. A job whose time passed while the
-# Mac slept runs on wake; add a max-lateness check if a stale run is ever unwanted.
+# Concurrency is per key: a job's key is its "# repo: <owner/name>" header, or "_default" without
+# one. Jobs with different keys run at the same time, jobs with one key run one at a time in
+# timestamp order, and at most AGENT_QUEUE_CAP (default 3) run at once. Each running job has
+# running/<name>.pid; a job whose pid is dead (crash, reboot) is failed on the next tick so one
+# crash cannot block a key. The launchd plist sets AbandonProcessGroup so the jobs outlive a tick.
+#
+# ponytail: a recycled pid after a reboot could look alive; compare process start times if it bites.
+# A job whose time passed while the Mac slept runs on wake; add a max-lateness check if a stale
+# run is ever unwanted. A dependency-blocked job does not hold back later jobs of its key.
 
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+CAP="${AGENT_QUEUE_CAP:-3}"
 mkdir -p "$Q"/pending "$Q"/running "$Q"/done "$Q"/failed "$Q"/logs
 
-now=$(date +%Y-%m-%dT%H-%M)
+notify() {   # AGENT_QUEUE_NOTIFY overrides the notification command (tests)
+  if [[ -n "${AGENT_QUEUE_NOTIFY:-}" ]]; then "$AGENT_QUEUE_NOTIFY" "$1"
+  else osascript -e "display notification \"$1\" with title \"Agent queue\"" 2>/dev/null || true; fi
+}
+key_of() { local k; k=$(sed -n 's/^# repo: //p' "$1" | head -1); echo "${k:-_default}"; }
 
+# Wrapper mode: run one claimed job, then file it.
+if [[ "${1:-}" == --wrap ]]; then
+  name=$2; log="$Q/logs/${name%.job}.log"
+  if bash "$Q/running/$name" >"$log" 2>&1; then
+    mv "$Q/running/$name" "$Q/done/$name"
+  else
+    mv "$Q/running/$name" "$Q/failed/$name"
+    notify "$name failed — see $log"
+  fi
+  rm -f "$Q/running/$name.pid"
+  exit 0
+fi
+
+# A job that finished before its pid was written leaves an orphan pid file.
+for pf in "$Q"/running/*.pid; do [[ -e "$pf" && ! -e "${pf%.pid}" ]] && rm -f "$pf"; done
+
+# Recover jobs whose runner died; collect the keys and count of the live ones.
+busy=" "; running=0
+for job in "$Q"/running/*.job; do
+  [[ -e "$job" ]] || continue
+  name=${job##*/}; pid=$(cat "$job.pid" 2>/dev/null)
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    busy+="$(key_of "$job") "; running=$((running + 1))
+  else
+    mv "$job" "$Q/failed/$name" 2>/dev/null && notify "$name failed — its runner died, see $Q/logs/${name%.job}.log"
+    rm -f "$job.pid"
+  fi
+done
+
+now=$(date +%Y-%m-%dT%H-%M)
 for job in "$Q"/pending/*.job; do
   [[ -e "$job" ]] || continue
   name=${job##*/}
   [[ "${name%%_*}" > "$now" ]] && continue
+  (( running >= CAP )) && break
+  key=$(key_of "$job")
+  [[ "$busy" == *" $key "* ]] && continue
   dep=$(sed -n 's/^# depends-on: //p' "$job" | head -1)
   if [[ -n "$dep" && ! -e "$Q/done/$dep" ]]; then
     if [[ -e "$Q/failed/$dep" ]]; then mv "$job" "$Q/failed/$name" 2>/dev/null; fi   # a failed dependency fails the job
     continue
   fi
   mv "$job" "$Q/running/$name" 2>/dev/null || continue   # lost the claim to another runner
-
-  log="$Q/logs/${name%.job}.log"
-  if bash "$Q/running/$name" >"$log" 2>&1; then
-    mv "$Q/running/$name" "$Q/done/$name"
-  else
-    mv "$Q/running/$name" "$Q/failed/$name"
-    osascript -e "display notification \"$name failed — see $log\" with title \"Agent queue\"" 2>/dev/null || true
-  fi
+  "$0" --wrap "$name" >/dev/null 2>&1 &
+  echo $! > "$Q/running/$name.pid"
+  disown
+  busy+="$key "; running=$((running + 1))
 done

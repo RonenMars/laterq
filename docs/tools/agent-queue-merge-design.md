@@ -8,7 +8,7 @@ summary: "Design for a guarded, queued PR merge script (rebase, wait for CI, squ
 
 # Agent queue: guarded merge job
 
-Status: design only, nothing built. Builds on `docs/tools/agent-queue.md` (runner, `agent-queue-push-prs`) and `docs/tools/agent-queue-phase2-design.md` (`later`).
+Status: design; step 1, the per-repo runner, is built (`bin/agent-queue-run`), the rest is not. Builds on `docs/tools/agent-queue.md` (runner, `agent-queue-push-prs`) and `docs/tools/agent-queue-phase2-design.md` (`later`).
 
 ## Why a script, not a prompt
 

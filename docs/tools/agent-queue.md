@@ -18,7 +18,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 
 | File | Role |
 |---|---|
-| `bin/agent-queue-run` | Runs due jobs, one at a time |
+| `bin/agent-queue-run` | Runs due jobs in the background, one at a time per repo key, at most 3 at once |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs |
 | `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; tasks run directly; `--review` holds one in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
@@ -39,7 +39,11 @@ Queued runs use `--permission-mode dontAsk`, so only the fixed allowlist works; 
 
 A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails.
 
-A job whose time passed while the Mac slept runs on wake. Jobs run one at a time, so a long job delays later ones.
+A job whose time passed while the Mac slept runs on wake. Jobs run concurrently per key: a job's key is its `# repo: <owner/name>` header, or `_default` without one, so jobs for different repos run at the same time while jobs for one key run one at a time in timestamp order, and at most 3 run at once (`AGENT_QUEUE_CAP` changes that).
+Each running job has `running/<name>.pid`; a job whose pid is dead after a crash or reboot is moved to `failed/` with a notification on the next tick, so one crash cannot block a key.
+The plist sets `AbandonProcessGroup`, which keeps the background jobs alive after the 60-second tick exits; re-render the plist (`scripts/render-templates.sh`) and reload the agent to pick it up.
+`scripts/test-agent-queue-run.sh` tests this against a throwaway queue directory.
+A long job now delays only later jobs with the same key.
 
 ## `agent-queue-push-prs`
 
