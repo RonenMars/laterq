@@ -21,6 +21,8 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-run` | Runs due jobs in the background, one at a time per repo key, at most 3 at once |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs |
+| `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
+| `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
 | `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; tasks run directly; `--review` holds one in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 
 ## A job
@@ -71,3 +73,12 @@ launchctl print gui/$UID/com.ronenmars.agent-queue | grep -E 'state|run interval
 Tested in a throwaway repo with a local bare remote: the runner moves due, failing and future jobs to `done/`, `failed/` and `pending/`; the push script holds a public repo at 10:40, redates three commits at a simulated Wednesday 21:15 (new dates 20:22, 20:43 and 21:10, author equals committer, pushed), keeps the original date for a private repo, and skips stacked and dirty branches.
 
 Not verified: commit signing during the redate under launchd (signing as configured may need an agent that launchd cannot reach), and `gh pr create` and `gh repo view` against GitHub, since the sandbox remote is not GitHub.
+
+## Merging a PR from the queue
+
+`bin/agent-queue-merge-pr --repo <owner/name> --pr <number>` is a plain job body; it is built and tested (`scripts/test-agent-queue-merge-pr.sh`, `scripts/test-agent-queue-lock.sh`) but not yet reachable through `later --run`.
+It takes `~/.agent-queue/locks/<owner>__<repo>.lock` first, so a second merge in the same repo waits (up to the CI timeout) or fails.
+It waits for CI up to `max(2 x average CI time, 10 min)`; the average comes from the last 45 days of workflow runs and is cached in `~/.agent-queue/ci-stats/<owner>__<repo>.json` for 45 days (`--print-timeout` shows the value).
+Every refusal logs `STOP: <reason>` and exits 1, which files the job under `failed/` with a notification.
+It never resolves conflicts, retries CI or reverts a merge; red CI on the base branch after the merge fails the job and leaves the merge in place.
+Not verified in a sandbox: real `gh` against GitHub, and commit signing under launchd.

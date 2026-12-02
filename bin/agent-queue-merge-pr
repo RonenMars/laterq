@@ -1,0 +1,180 @@
+#!/bin/bash
+# agent-queue-merge-pr — merge one PR: rebase if behind, wait for CI, squash-merge, verify main.
+#
+#   agent-queue-merge-pr --repo <owner/name> --pr <number> [--from <label>] [--print-timeout]
+#
+# Queued with `later --run merge-pr`. Design and rules: docs/tools/agent-queue-merge-design.md.
+# Any failed step logs "STOP: <why>" and exits 1; the runner files the job under failed/ and notifies.
+# It never resolves conflicts, retries CI, reverts, batches, or touches the main checkout.
+#
+# Test overrides: GH, GIT, AGENT_QUEUE_DIR, AGENT_QUEUE_WORKTREES, AGENT_QUEUE_NOTIFY, AGENT_QUEUE_LOCK,
+# MERGE_NOW ("<weekday 1-7> <HHMM>"), MERGE_POLL, MERGE_SETTLE, MERGE_TIMEOUT_FLOOR, MERGE_TIMEOUT_DEFAULT.
+#
+# ponytail: CI on the new head is judged by `gh pr checks` plus a headRefOid == pushed-sha check after a
+# settle delay (the same approach as scripts/merge-loop.sh), not by check-run shas; macOS only (date -v, osascript).
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+GH=${GH:-gh}
+GIT=${GIT:-/opt/homebrew/bin/git}
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+WT_ROOT=${AGENT_QUEUE_WORKTREES:-$HOME/dev/worktrees}
+POLL=${MERGE_POLL:-30}
+SETTLE=${MERGE_SETTLE:-20}
+FLOOR=${MERGE_TIMEOUT_FLOOR:-600}
+DEFAULT_TIMEOUT=${MERGE_TIMEOUT_DEFAULT:-1200}
+LOCKBIN=${AGENT_QUEUE_LOCK:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}
+
+REPO="" PR="" FROM="-" PRINT=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --repo) REPO=${2:-}; shift ;;
+    --pr) PR=${2:-}; shift ;;
+    --from) FROM=${2:-}; shift ;;
+    --print-timeout) PRINT=1 ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "--repo must be <owner/name>" >&2; exit 2; }
+[[ "$PR" =~ ^[0-9]+$ ]] || { echo "--pr must be a number" >&2; exit 2; }
+
+gh() { "$GH" "$@"; }
+g() { "$GIT" -C "$wt" "$@"; }
+log() { echo "$(date '+%F %T') $*"; }
+stop() { log "STOP: $*"; exit 1; }
+notify() {
+  if [[ -n "${AGENT_QUEUE_NOTIFY:-}" ]]; then "$AGENT_QUEUE_NOTIFY" "$1"
+  else osascript -e "display notification \"$1\" with title \"Agent queue\"" 2>/dev/null || true; fi
+}
+
+# Push window: held 09:00-18:29 Sunday to Thursday (weekday 5 and 6 are Friday and Saturday).
+hold() {
+  local dow hm
+  read -r dow hm <<<"${MERGE_NOW:-$(date '+%u %H%M')}"
+  [ "$dow" -ge 5 ] && [ "$dow" -le 6 ] && return 1
+  hm=$((10#$hm)); [ "$hm" -ge 900 ] && [ "$hm" -lt 1830 ]
+}
+
+# Seconds to wait for CI: max(2 x average, FLOOR) from 45 days of history, cached per repo.
+ci_timeout() {
+  local f="$Q/ci-stats/${REPO/\//__}.json" c avg since runs res n
+  if [ -f "$f" ]; then
+    c=$(jq -r '.computedAt|fromdateiso8601' "$f" 2>/dev/null); avg=$(jq -r .avgSeconds "$f" 2>/dev/null)
+    if [[ "$c" =~ ^[0-9]+$ && "$avg" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - c )) -lt $((45 * 86400)) ]; then
+      echo $(( avg * 2 > FLOOR ? avg * 2 : FLOOR )); return
+    fi
+  fi
+  since=$(date -v-45d +%F)
+  runs=$(gh run list --repo "$REPO" --created ">=$since" --limit 200 \
+    --json headSha,startedAt,updatedAt,conclusion,createdAt 2>/dev/null) || runs="[]"
+  res=$(jq -c '[group_by(.headSha)[] | select(all(.[]; .conclusion=="success"))
+      | ((map(.updatedAt|fromdateiso8601)|max) - (map(.startedAt|fromdateiso8601)|min))]
+      | {n: length, avg: (if length>0 then (add/length|floor) else 0 end)}' <<<"$runs" 2>/dev/null) || res='{"n":0,"avg":0}'
+  n=$(jq -r .n <<<"$res"); avg=$(jq -r .avg <<<"$res")
+  if [ "$n" -ge 5 ] 2>/dev/null; then
+    mkdir -p "$Q/ci-stats"
+    jq -n --arg r "$REPO" --argjson a "$avg" --argjson n "$n" --arg t "$(date -u +%FT%TZ)" \
+      '{repo:$r, avgSeconds:$a, samples:$n, windowDays:45, computedAt:$t}' > "$f"
+    echo $(( avg * 2 > FLOOR ? avg * 2 : FLOOR ))
+  else
+    echo "$DEFAULT_TIMEOUT"
+  fi
+}
+
+TIMEOUT=$(ci_timeout)
+if [ "$PRINT" = 1 ]; then echo "$TIMEOUT"; exit 0; fi
+
+"$LOCKBIN" take "$REPO" --pid $$ --job "merge-pr-$PR" --timeout "$TIMEOUT" || stop "could not take the lock on $REPO"
+trap '"$LOCKBIN" release "$REPO" --pid $$ 2>/dev/null' EXIT
+notify "merging $REPO PR $PR (from $FROM)"
+log "start: $REPO PR $PR from $FROM, CI timeout ${TIMEOUT}s"
+
+view() { gh pr view "$PR" --repo "$REPO" --json state,isDraft,author,baseRefName,headRefName,headRefOid,isCrossRepository,mergeStateStatus,mergeCommit; }
+field() { jq -r "$1" <<<"$v"; }
+
+v=$(view) || stop "cannot read the PR"
+[ "$(field .state)" = OPEN ] || stop "PR is not open"
+[ "$(field .isDraft)" = false ] || stop "PR is a draft"
+[ "$(field .author.login)" = RonenMars ] || stop "PR author is not RonenMars"
+[ "$(field .isCrossRepository)" = false ] || stop "PR is from a fork"
+base=$(field .baseRefName); head=$(field .headRefName); oid=$(field .headRefOid)
+[ "$head" != "$base" ] || stop "head branch equals the base branch"
+
+vis=$(gh repo view "$REPO" --json visibility -q .visibility 2>/dev/null) || vis=""
+case "$vis" in
+  PRIVATE|INTERNAL) ;;
+  *) [ "$REPO" = owner/public-repo ] || ! hold || stop "held: $REPO is public or unreadable and the push hold is on" ;;
+esac
+
+wt=""
+for d in "$WT_ROOT/${REPO#*/}"/*/; do
+  [ -e "${d}.git" ] || continue
+  [ "$("$GIT" -C "$d" symbolic-ref --short -q HEAD)" = "$head" ] && { wt=${d%/}; break; }
+done
+[ -n "$wt" ] || stop "no worktree for branch $head under $WT_ROOT/${REPO#*/}"
+[ -z "$(g status --porcelain)" ] || stop "worktree $wt has uncommitted changes"
+log "worktree $wt, branch $head, base $base"
+
+# Rebases onto the base when behind and pushes with a lease on the PR's own head.
+update_branch() {
+  g fetch -q origin || stop "git fetch failed"
+  [ "$(g rev-parse HEAD)" = "$oid" ] || stop "worktree is at $(g rev-parse --short HEAD) but the PR head is ${oid:0:7}"
+  g merge-base --is-ancestor "origin/$base" HEAD && return 0
+  log "behind $base: rebasing"
+  g rebase -q "origin/$base" >/dev/null 2>&1 || { g rebase --abort >/dev/null 2>&1; stop "rebase conflict, nothing pushed"; }
+  v=$(view) || stop "cannot read the PR"
+  [ "$(field .state)" = OPEN ] || stop "PR is no longer open"
+  g push -q --force-with-lease="$head:$oid" origin "$head" >/dev/null 2>&1 || stop "push rejected (the head moved?)"
+  oid=$(g rev-parse HEAD)
+  log "pushed rebased head ${oid:0:7}"
+  sleep "$SETTLE"
+  v=$(view) || stop "cannot read the PR"
+  [ "$(field .mergeStateStatus)" != BLOCKED ] || stop "PR is BLOCKED after the rebase push (signed commits required?)"
+}
+
+wait_green() {
+  local deadline=$((SECONDS + TIMEOUT)) c
+  while :; do
+    v=$(view) || stop "cannot read the PR"
+    [ "$(field .state)" = OPEN ] || stop "PR is no longer open"
+    [ "$(field .headRefOid)" = "$oid" ] || stop "head moved to $(field .headRefOid | cut -c1-7) while waiting for CI"
+    c=$(gh pr checks "$PR" --repo "$REPO" --json name,bucket 2>/dev/null); [ -n "$c" ] || c="[]"
+    [ "$(jq 'map(select(.bucket=="fail" or .bucket=="cancel"))|length' <<<"$c")" -gt 0 ] && stop "a check failed"
+    [ "$(jq 'length>0 and all(.[]; .bucket=="pass" or .bucket=="skipping")' <<<"$c")" = true ] && return 0
+    [ $SECONDS -ge $deadline ] && stop "timed out after ${TIMEOUT}s waiting for CI"
+    sleep "$POLL"
+  done
+}
+
+rounds=0
+while :; do
+  rounds=$((rounds + 1)); [ $rounds -le 3 ] || stop "the base branch keeps moving: rebased 3 times"
+  update_branch
+  wait_green
+  g fetch -q origin || stop "git fetch failed"
+  g merge-base --is-ancestor "origin/$base" "$oid" && break
+  log "behind again after the wait"
+done
+log "CI green on ${oid:0:7}"
+
+v=$(view) || stop "cannot read the PR"
+[ "$(field .headRefOid)" = "$oid" ] || stop "head moved before the merge"
+gh pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$oid" >/dev/null || stop "merge command failed"
+v=$(view) || stop "cannot read the PR"
+[ "$(field .state)" = MERGED ] || stop "merge did not land"
+mc=$(field .mergeCommit.oid)
+log "merged as ${mc:0:7}"
+
+deadline=$((SECONDS + TIMEOUT))
+while :; do
+  r=$(gh run list --repo "$REPO" --branch "$base" --commit "$mc" --json status,conclusion 2>/dev/null); [ -n "$r" ] || r="[]"
+  if [ "$(jq 'length>0 and all(.[]; .status=="completed")' <<<"$r")" = true ]; then
+    [ "$(jq 'all(.[]; .conclusion=="success")' <<<"$r")" = true ] && break
+    stop "CI on $base is red for merge commit ${mc:0:7}; the merge stands, nothing was reverted"
+  fi
+  [ $SECONDS -ge $deadline ] && stop "timed out after ${TIMEOUT}s waiting for CI on $base"
+  sleep "$POLL"
+done
+log "done: $REPO PR $PR merged as ${mc:0:7}, CI on $base green"

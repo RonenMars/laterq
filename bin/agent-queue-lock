@@ -1,0 +1,62 @@
+#!/bin/bash
+# agent-queue-lock — per-repo lock shared by everything that merges, rebases or pushes in a repo.
+#
+#   agent-queue-lock take    <owner/name> [--pid N] [--job NAME] [--timeout SECS]
+#   agent-queue-lock release <owner/name> [--pid N]
+#   agent-queue-lock status  <owner/name>
+#
+# The lock is the directory ~/.agent-queue/locks/<owner>__<repo>.lock (mkdir is atomic) holding an
+# owner file: pid, job, start. take exits 0 when it holds the lock, 1 after the timeout (whole seconds, default 1200),
+# 2 on bad arguments. A lock whose pid is dead is stale and is replaced. release only removes a lock
+# held by --pid (default: the caller's parent), so one process cannot free another's lock.
+# status exits 0 when a live pid holds the lock and prints its owner file, 1 otherwise.
+#
+# ponytail: a recycled pid could make a stale lock look held (it then times out); a crash between
+# mkdir and the owner write wedges the lock until the taker's timeout. Add start-time checks if either bites.
+
+set -uo pipefail
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+POLL="${AGENT_QUEUE_LOCK_POLL:-30}"
+
+cmd=${1:-}; repo=${2:-}; shift 2 2>/dev/null
+pid=$PPID job=- timeout=1200
+while [ $# -gt 0 ]; do
+  case $1 in
+    --pid) pid=$2; shift ;;
+    --job) job=$2; shift ;;
+    --timeout) timeout=$2; shift ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "bad repo name" >&2; exit 2; }
+[[ "$pid" =~ ^[0-9]+$ && "$timeout" =~ ^[0-9]+$ ]] || { echo "bad pid or timeout" >&2; exit 2; }
+dir="$Q/locks/${repo/\//__}.lock"
+owner_pid() { sed -n 's/^pid=//p' "$dir/owner" 2>/dev/null | head -1; }
+alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+
+case $cmd in
+  take)
+    mkdir -p "$Q/locks"
+    deadline=$(( $(date +%s) + timeout ))
+    while :; do
+      if mkdir "$dir" 2>/dev/null; then
+        printf 'pid=%s\njob=%s\nstart=%s\n' "$pid" "$job" "$(date +%FT%T)" > "$dir/owner"; exit 0
+      fi
+      op=$(owner_pid)
+      if [ "$op" = "$pid" ]; then printf 'pid=%s\njob=%s\nstart=%s\n' "$pid" "$job" "$(date +%FT%T)" > "$dir/owner"; exit 0; fi
+      if [ -n "$op" ] && ! alive "$op"; then
+        echo "stale lock on $repo (pid $op gone), replacing" >&2; rm -rf "$dir"; continue
+      fi
+      [ "$(date +%s)" -ge "$deadline" ] && { echo "lock on $repo held by pid ${op:-?}, gave up" >&2; exit 1; }
+      sleep "$POLL"
+    done ;;
+  release)
+    [ -d "$dir" ] || exit 0
+    [ "$(owner_pid)" = "$pid" ] || { echo "lock on $repo is not held by pid $pid" >&2; exit 1; }
+    rm -rf "$dir" ;;
+  status)
+    op=$(owner_pid); alive "$op" || exit 1
+    cat "$dir/owner" ;;
+  *) echo "usage: agent-queue-lock take|release|status <owner/name> [...]" >&2; exit 2 ;;
+esac
