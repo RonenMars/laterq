@@ -79,7 +79,7 @@ It is the source of truth: the daily report and any "what happened" question rea
 
 One email a day summarising the queue's work, sent when the day's work is finished.
 
-- **When:** the first tick on which no job is running and no job whose time has already passed is waiting, after at least one job reached `done/` or `failed/` that day. Jobs scheduled for later in the day or tomorrow do not hold it back. If more jobs finish after the email went out, they appear in the next day's report.
+- **When:** at a fixed 20:00 and 23:30 local time, two reports a day. Each report covers the jobs that reached `done/` or `failed/` since the previous report; the 20:00 one covers since 23:30 the night before. If nothing finished in the window, no email is sent. A job still running at report time appears in the next report, not as a partial one.
 - **Content:** a bullet list, one bullet per task completed or failed. Each bullet names the job, says done or failed, and carries at least one sentence of at least 6 words saying what happened, for a failure also why. More words are welcome but each bullet should stay short, about two sentences at most. A header line gives counts: N done, M failed.
 - **How it is built:** a `claude -p` job whose only allowed tools are reading `activity.jsonl` and the Gmail send tool, with the recipient fixed to your own address and a budget cap. A plain shell job cannot send mail: the only sanctioned path is the Gmail connector (`mcp__claude_ai_Gmail__send_message`), and local `mail`, `mailx` and `sendmail` are banned because they silently fail. It follows the `email-me` skill format: HTML body with inline CSS plus a plain-text twin, PRs as full URLs, no secrets.
 - **Failure of the report itself:** if the email cannot be sent (for example the Gmail connector is not logged in under launchd), the job fails with a macOS notification and writes the report to `~/.agent-queue/reports/<date>.md` so nothing is lost.
@@ -156,5 +156,5 @@ Per the specced-work rule: failing tests first, then implement, then break each 
 3. Resolved: the `block-risky-bash.js` lock rule is built together with the script.
 4. Resolved: a macOS notification at start; no per-merge email; the activity log plus a daily email report instead.
 5. Resolved: build order is the runner change first as its own change, then the merge script and the lock helper, then the hook rule, then the activity log writers and the daily report.
-6. Does "the end of every daily later-tasks completion" mean the quiet-queue rule in "Daily report", or a fixed time of day?
+6. Resolved: a fixed time, twice a day, 20:00 and 23:30.
 7. The report needs the Gmail connector to be logged in when launchd runs it. This is unverified; the first report doubles as the test.
