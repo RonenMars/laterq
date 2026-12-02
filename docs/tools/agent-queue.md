@@ -76,7 +76,8 @@ Not verified: commit signing during the redate under launchd (signing as configu
 
 ## Merging a PR from the queue
 
-`bin/agent-queue-merge-pr --repo <owner/name> --pr <number>` is a plain job body; it is built and tested (`scripts/test-agent-queue-merge-pr.sh`, `scripts/test-agent-queue-lock.sh`) but not yet reachable through `later --run`.
+`bin/agent-queue-merge-pr --repo <owner/name> --pr <number>` is a plain job body; queue it with `later --run merge-pr --repo <owner/name> --pr <number> [--at HH:MM] [--from <who>] [--depends-on <job>]` (`scripts/test-later-run.sh`; the script's own tests are `scripts/test-agent-queue-merge-pr.sh` and `scripts/test-agent-queue-lock.sh`).
+`--run` takes a registered script name only (`RUNS` in `bin/later`), no prompt and no `--cwd`; `--repo` and `--pr` are regex-checked, and the job file carries `# repo: <owner/name>` so the runner serialises jobs per repo.
 It takes `~/.agent-queue/locks/<owner>__<repo>.lock` first, so a second merge in the same repo waits (up to the CI timeout) or fails.
 It waits for CI up to `max(2 x average CI time, 10 min)`; the average comes from the last 45 days of workflow runs and is cached in `~/.agent-queue/ci-stats/<owner>__<repo>.json` for 45 days (`--print-timeout` shows the value).
 Every refusal logs `STOP: <reason>` and exits 1, which files the job under `failed/` with a notification.
