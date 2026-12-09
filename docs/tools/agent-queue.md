@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs, plus a script that pushes worktree branches and opens PRs under the push-hours rules."
+summary: "A launchd-driven queue of timed shell jobs. later --run queues scoped push-prs and merge-pr jobs; push-prs can be limited to chosen worktrees."
 ---
 
 # Agent queue
@@ -20,10 +20,10 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 |---|---|
 | `bin/agent-queue-run` | Runs due jobs in the background, one at a time per repo key, at most 3 at once |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
-| `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run) |
+| `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task: `later --at 21:15 --cwd <worktree> --from codex "<prompt>"`; tasks run directly; `--review` holds one in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`) or a registered script (`--run merge-pr` / `--run push-prs`); `--review` holds a prompt in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 
 ## A job
 
@@ -32,9 +32,7 @@ The runner claims it with an atomic `mv` to `running/`, runs it, and files it un
 A failure raises a macOS notification.
 
 ```bash
-cat > ~/.agent-queue/pending/2026-11-18T21-15_push-prs.job <<'EOF'
-~/dotfiles/bin/agent-queue-push-prs --apply
-EOF
+later --run push-prs --only tb-mobile/pr1726 --at 18:40 --from cursor
 ```
 
 Queued runs use `--permission-mode dontAsk`, so only the fixed allowlist works; git commands additionally need the worktree to be trusted by Claude Code (open `claude` in it once). See `docs/tools/agent-queue-phase2-design.md`.
@@ -49,13 +47,17 @@ A long job now delays only later jobs with the same key.
 
 ## `agent-queue-push-prs`
 
-Dry run unless `--apply`. For each branch in `~/dev/worktrees/<repo>/<slug>` with unpushed commits it applies the push-hours table in `ai-tools/claude/CLAUDE.md`:
+Dry run unless `--apply`. For each matching worktree under `~/dev/worktrees/<repo>/<slug>` with unpushed commits it applies the push-hours table in `ai-tools/claude/CLAUDE.md`:
 
 - private or internal repo, Fri/Sat, or Sun–Thu before 09:00: push as is
 - public or unreadable repo, Sun–Thu 09:00–18:29: held
 - same, Sun–Thu from 18:30: redate (author and committer date, 10–55 minute gaps, none before 18:30), then push
 
+`--only <repo>/<slug>` (repeatable) and `--worktree <path>` (repeatable) limit the run to those worktrees; a missing one is an error. With neither flag it still scans every worktree, which is why `later --run push-prs` requires a filter — queueing the unscoped sweep would push every held branch at 18:30. `AQ_ROOT` remains a test override, not the way to scope a job.
+
 It then opens the PR with `gh pr create --fill-first`. It skips main/master, a branch whose PR is MERGED or CLOSED, stacked branches, and a dirty tree when a redate is due. It never merges or deploys.
+
+Queue it with `later --run push-prs --only <repo>/<slug> [--only ...] [--at HH:MM] [--from <who>] [--depends-on <job>]`. The job body is `agent-queue-push-prs --apply --only …`. If every selected worktree has the same GitHub origin, the job gets a `# repo: <owner/name>` header so the runner serialises it with merge jobs for that repo; the repo lock still serialises a hand-written job that has no header.
 
 ## Install
 
@@ -72,12 +74,12 @@ launchctl print gui/$UID/com.ronenmars.agent-queue | grep -E 'state|run interval
 
 Tested in a throwaway repo with a local bare remote: the runner moves due, failing and future jobs to `done/`, `failed/` and `pending/`; the push script holds a public repo at 10:40, redates three commits at a simulated Wednesday 21:15 (new dates 20:22, 20:43 and 21:10, author equals committer, pushed), keeps the original date for a private repo, and skips stacked and dirty branches.
 
-Not verified: commit signing during the redate under launchd (signing as configured may need an agent that launchd cannot reach), and `gh pr create` and `gh repo view` against GitHub, since the sandbox remote is not GitHub.
+The runner and the push/merge scripts source `shell/ssh-agent-init.sh` (override: `AQ_SSH_INIT=`) so a redate under launchd can sign with the same agent a login shell uses. Not verified against GitHub: `gh pr create` and `gh repo view`, since the sandbox remote is not GitHub.
 
 ## Merging a PR from the queue
 
-`bin/agent-queue-merge-pr --repo <owner/name> --pr <number>` is a plain job body; queue it with `later --run merge-pr --repo <owner/name> --pr <number> [--at HH:MM] [--from <who>] [--depends-on <job>]` (`scripts/test-later-run.sh`; the script's own tests are `scripts/test-agent-queue-merge-pr.sh` and `scripts/test-agent-queue-lock.sh`).
-`--run` takes a registered script name only (`RUNS` in `bin/later`), no prompt and no `--cwd`; `--repo` and `--pr` are regex-checked, and the job file carries `# repo: <owner/name>` so the runner serialises jobs per repo.
+`bin/agent-queue-merge-pr --repo <owner/name> (--pr <number> | --branch <name>)` is a plain job body; queue it with `later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at HH:MM] [--from <who>] [--depends-on <job>]` (`scripts/test-later-run.sh`; the script's own tests are `scripts/test-agent-queue-merge-pr.sh` and `scripts/test-agent-queue-lock.sh`).
+`--branch` looks up the open PR for that head when the job runs and stops if there is not exactly one, so a public-repo merge can be queued before 18:30 and chained with `--depends-on` onto a `push-prs` job that will open the PR. `--run` takes a registered script name only (`RUNS` in `bin/later`: `merge-pr`, `push-prs`), no prompt and no `--cwd`; arguments are regex-checked, and a merge job file carries `# repo: <owner/name>` so the runner serialises jobs per repo. Two merges are two jobs: queue the second with `--depends-on` the first.
 It takes `~/.agent-queue/locks/<owner>__<repo>.lock` first, so a second merge in the same repo waits (up to the CI timeout) or fails.
 It waits for CI up to `max(2 x average CI time, 10 min)`; the average comes from the last 45 days of workflow runs and is cached in `~/.agent-queue/ci-stats/<owner>__<repo>.json` for 45 days (`--print-timeout` shows the value).
 Every refusal logs `STOP: <reason>` and exits 1, which files the job under `failed/` with a notification.

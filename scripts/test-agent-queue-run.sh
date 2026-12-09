@@ -4,7 +4,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 RUN=${RUN:-$HERE/../bin/agent-queue-run}
 T=$(mktemp -d); trap 'pkill -f "$T/q/running" 2>/dev/null; rm -rf "$T"' EXIT
-export AGENT_QUEUE_DIR=$T/q AGENT_QUEUE_NOTIFY=$T/notify
+export AGENT_QUEUE_DIR=$T/q AGENT_QUEUE_NOTIFY=$T/notify AQ_SSH_INIT=
 printf '#!/bin/bash\necho "$1" >> "%s/notes"\n' "$T" > "$T/notify"; chmod +x "$T/notify"
 PASS=0 FAIL=0
 ok()   { PASS=$((PASS + 1)); }

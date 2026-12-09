@@ -1,8 +1,14 @@
 #!/bin/bash
-# agent-queue-push-prs — push every worktree branch that has unpushed commits and open its PR,
+# agent-queue-push-prs — push worktree branches that have unpushed commits and open their PRs,
 # following the push-hours table in ~/.claude/CLAUDE.md. Dry run unless --apply.
 #
-# Per branch in ~/dev/worktrees/<repo>/<slug>:
+#   agent-queue-push-prs [--apply] [--only <repo>/<slug>]... [--worktree <path>]... [--from <label>]
+#
+# With no --only/--worktree: every worktree under ~/dev/worktrees/<repo>/<slug>.
+# --only and --worktree (repeatable) limit the run to those worktrees; a missing one is an error.
+# Queue a scoped run with `later --run push-prs --only <repo>/<slug>`.
+#
+# Per matching branch:
 #   skip   main/master, detached HEAD, a MERGED/CLOSED PR, stacked branches (handle by hand),
 #          a dirty tree when a redate is due
 #   row    PRIVATE/INTERNAL repo or Fri/Sat or Sun–Thu before 09:00 → push as is
@@ -11,22 +17,69 @@
 #   then   git push -u origin <branch>; gh pr create --fill-first unless a PR is open
 #
 # Takes the repo's queue lock around each push, so it never races a queued merge job.
-# Test overrides: AQ_NOW (epoch), AQ_VISIBILITY (PRIVATE|PUBLIC), AQ_ROOT (worktree root), AQ_LOCK_BIN, AQ_LOCK_TIMEOUT.
+# Signing: sources ssh-agent-init.sh so a redate under launchd can sign (override: AQ_SSH_INIT).
+# Test overrides: AQ_NOW (epoch), AQ_VISIBILITY (PRIVATE|PUBLIC), AQ_ROOT (worktree root), AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT.
 # ponytail: stacked branches are skipped, not stacked-PR'd; handle them by hand.
 
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 APPLY=0
-[[ "${1:-}" == "--apply" ]] && APPLY=1
 ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
+FROM=""
+onlys=()
+wts=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --apply) APPLY=1; shift ;;
+    --only) onlys+=("${2:-}"); shift 2 ;;
+    --worktree) wts+=("${2:-}"); shift 2 ;;
+    --from) FROM=${2:-}; shift 2 ;;
+    -h|--help)
+      echo "usage: agent-queue-push-prs [--apply] [--only <repo>/<slug>]... [--worktree <path>]... [--from <label>]"
+      exit 0 ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+init=${AQ_SSH_INIT-$HOME/dotfiles/shell/ssh-agent-init.sh}
+[[ -n "$init" && -f "$init" ]] && . "$init"
+
 NOW="${AQ_NOW:-$(date +%s)}"
 dow=$(date -r "$NOW" +%u)                  # 1=Mon … 7=Sun
 hm=$((10#$(date -r "$NOW" +%H%M)))
 floor=$(date -j -f '%Y-%m-%d %H:%M' "$(date -r "$NOW" +%Y-%m-%d) 18:30" +%s)
 
 say() { echo "$*"; }
-alog() { "${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}/agent-queue-log" "$@" || true; }   # activity log, best effort
+alog() { "${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}/agent-queue-log" "$@" ${FROM:+--from "$FROM"} || true; }   # activity log, best effort
+
+# Canonical paths of --only/--worktree; empty means every worktree under ROOT.
+filters=()
+root=$(cd "$ROOT" 2>/dev/null && pwd -P) || { echo "$ROOT does not exist" >&2; exit 2; }
+add_filter() {
+  local p=$1
+  [[ -e "$p/.git" ]] || { echo "not a worktree: $p" >&2; exit 2; }
+  p=$(cd "$p" && pwd -P)
+  [[ "$p" == "$root"/* ]] || { echo "worktree must be inside $ROOT: $p" >&2; exit 2; }
+  filters+=("$p")
+}
+if [[ ${#onlys[@]} -gt 0 ]]; then
+  for o in "${onlys[@]}"; do
+    [[ "$o" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "--only must be <repo>/<slug>" >&2; exit 2; }
+    add_filter "$ROOT/$o"
+  done
+fi
+if [[ ${#wts[@]} -gt 0 ]]; then
+  for w in "${wts[@]}"; do
+    add_filter "$w"
+  done
+fi
+wanted() {
+  local p=$1 f
+  [[ ${#filters[@]} -eq 0 ]] && return 0
+  for f in "${filters[@]}"; do [[ "$p" == "$f" ]] && return 0; done
+  return 1
+}
 
 # Per-repo lock shared with the queue's merge jobs (bin/agent-queue-lock).
 LOCK="${AQ_LOCK_BIN:-$HOME/dotfiles/bin/agent-queue-lock}"
@@ -50,6 +103,7 @@ cands=()
 for wt in "$ROOT"/*/*/; do
   wt=${wt%/}
   [[ -e "$wt/.git" ]] || continue
+  wanted "$(cd "$wt" && pwd -P)" || continue
   br=$(git -C "$wt" symbolic-ref --short -q HEAD) || continue
   [[ "$br" == main || "$br" == master ]] && continue
   git -C "$wt" fetch -q origin 2>/dev/null

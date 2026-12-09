@@ -2,7 +2,8 @@
 # later — queue a Claude Code task from any agent. Claude Code is the only thing that runs it.
 #
 #   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
-#   later --run merge-pr --repo <owner/name> --pr <number> [--at ...] [--from <who>] [--depends-on <job>]
+#   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>]
+#   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>]
 #
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval.
 
@@ -10,7 +11,7 @@
 # where it waits for `/inbox`. Prints the job path.
 # Design: docs/tools/agent-queue-phase2-design.md.
 #
-# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd may point).
+# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN.
 # ponytail: no approval by default (owner's choice, 2026-11-18): any agent that can run a shell can queue a
 # Claude run with edit and commit rights inside ~/dev/worktrees. --from is a label, not authentication.
 # ponytail: the tool allowlist below is fixed; widen it here, not per job. dontAsk makes it a hard limit:
@@ -24,14 +25,34 @@ ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Read,Grep,Glob,Edit,Write,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
-RUNS='merge-pr'   # script registry for --run: name -> bin/agent-queue-<name>
+RUNS='merge-pr push-prs'   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$HOME/dotfiles/bin}"
 
 die() { echo "later: $*" >&2; exit 2; }
+usage() {
+  cat <<'EOF'
+later — queue a Claude Code prompt or a registered script for the agent-queue runner.
 
-at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=
+  later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
+  later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>]
+  later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>]
+
+--cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
+EOF
+}
+
+github_repo_of() {
+  local u
+  u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
+  [[ "$u" =~ [:/]([^/:]+)/([^/]+)$ ]] || return 1
+  echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
+}
+
+at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=
+onlys=(); wts=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -h|--help) usage; exit 0 ;;
     --at) at=${2:-}; shift 2 ;;
     --cwd) cwd=${2:-}; shift 2 ;;
     --from) from=${2:-}; shift 2 ;;
@@ -41,6 +62,9 @@ while [[ $# -gt 0 ]]; do
     --run) run=${2:-}; shift 2 ;;
     --repo) repo=${2:-}; shift 2 ;;
     --pr) pr=${2:-}; shift 2 ;;
+    --branch) branch=${2:-}; shift 2 ;;
+    --only) onlys+=("${2:-}"); shift 2 ;;
+    --worktree) wts+=("${2:-}"); shift 2 ;;
     --) shift; break ;;
     -*) die "unknown option $1" ;;
     *) break ;;
@@ -51,11 +75,23 @@ prompt="$*"
 if [[ -n "$run" ]]; then
   [[ " $RUNS " == *" $run "* ]] || die "--run must be one of: $RUNS"
   [[ -z "$prompt" && -z "$cwd" ]] || die "--run takes no prompt and no --cwd"
-  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "--repo must be <owner/name>"
-  [[ "$pr" =~ ^[0-9]+$ ]] || die "--pr must be a number"
   [[ "$dest" == pending ]] || die "--run cannot be combined with --review"
+  case "$run" in
+    merge-pr)
+      [[ ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "merge-pr does not take --only or --worktree"
+      [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "--repo must be <owner/name>"
+      if [[ -n "$pr" && -n "$branch" ]]; then die "merge-pr takes --pr or --branch, not both"; fi
+      if [[ -z "$pr" && -z "$branch" ]]; then die "merge-pr needs --pr or --branch"; fi
+      [[ -z "$pr" || "$pr" =~ ^[0-9]+$ ]] || die "--pr must be a number"
+      [[ -z "$branch" || "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || die "--branch must be a git branch name"
+      ;;
+    push-prs)
+      [[ -z "$repo$pr$branch" ]] || die "push-prs takes --only/--worktree, not --repo/--pr/--branch"
+      [[ ${#onlys[@]} -gt 0 || ${#wts[@]} -gt 0 ]] || die "push-prs needs --only or --worktree"
+      ;;
+  esac
 else
-  [[ -z "$repo$pr" ]] || die "--repo and --pr only go with --run"
+  [[ -z "$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "--repo --pr --branch --only --worktree only go with --run"
   [[ -n "$prompt" ]] || die "missing prompt"
   [[ -n "$cwd" ]] || die "--cwd is required"
 fi
@@ -64,10 +100,35 @@ fi
 [[ "$budget" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget must be a number of dollars"
 awk -v b="$budget" -v m="$MAX_BUDGET" 'BEGIN { exit !(b > 0 && b <= m) }' || die "--budget must be above 0 and at most $MAX_BUDGET"
 
+root=$(cd "$ROOT" 2>/dev/null && pwd -P) || die "$ROOT does not exist"
 if [[ -z "$run" ]]; then
   dir=$(cd "$cwd" 2>/dev/null && pwd -P) || die "--cwd $cwd is not a directory"
-  root=$(cd "$ROOT" 2>/dev/null && pwd -P) || die "$ROOT does not exist"
   [[ "$dir" == "$root"/* && "$dir" != *$'\n'* ]] || die "--cwd must be inside $root"
+elif [[ "$run" == push-prs ]]; then
+  wts_canon=(); origins=()
+  if [[ ${#onlys[@]} -gt 0 ]]; then
+    for o in "${onlys[@]}"; do
+      [[ "$o" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "--only must be <repo>/<slug>"
+      p=$(cd "$ROOT/$o" 2>/dev/null && pwd -P) || die "--only $o is not a directory under $ROOT"
+      [[ -e "$p/.git" ]] || die "--only $o is not a worktree"
+      [[ "$p" == "$root"/* ]] || die "--only $o must be inside $root"
+      r=$(github_repo_of "$p") && origins+=("$r")
+    done
+  fi
+  if [[ ${#wts[@]} -gt 0 ]]; then
+    for w in "${wts[@]}"; do
+      p=$(cd "$w" 2>/dev/null && pwd -P) || die "--worktree $w is not a directory"
+      [[ -e "$p/.git" ]] || die "--worktree $w is not a worktree"
+      [[ "$p" == "$root"/* && "$p" != *$'\n'* ]] || die "--worktree must be inside $root"
+      wts_canon+=("$p")
+      r=$(github_repo_of "$p") && origins+=("$r")
+    done
+  fi
+  repo=""
+  if [[ ${#origins[@]} -gt 0 ]]; then
+    uniq=$(printf '%s\n' "${origins[@]}" | sort -u)
+    [[ $(printf '%s\n' "$uniq" | grep -c .) -eq 1 ]] && repo=$uniq
+  fi
 fi
 
 if [[ -z "$at" ]]; then stamp=$(date +%Y-%m-%dT%H-%M)
@@ -78,24 +139,51 @@ elif [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; 
 else die "--at must be HH:MM or YYYY-MM-DDTHH:MM"
 fi
 
-[[ -n "$run" ]] && prompt="$run $repo $pr"
+if [[ -n "$run" ]]; then
+  case "$run" in
+    merge-pr) prompt="$run $repo ${pr:-$branch}" ;;
+    push-prs)
+      prompt=$run
+      [[ ${#onlys[@]} -gt 0 ]] && prompt="$prompt ${onlys[*]}"
+      [[ ${#wts[@]} -gt 0 ]] && prompt="$prompt ${wts[*]}"
+      ;;
+  esac
+fi
 slug=$(printf '%s' "$prompt" | tr -cs 'A-Za-z0-9' '-' | cut -c1-30 | sed 's/^-//; s/-$//')
 name="${stamp}_${slug:-task}-$RANDOM.job"
 mkdir -p "$Q/$dest"
 
 if [[ -n "$run" ]]; then
+  body=()
+  case "$run" in
+    merge-pr)
+      body=(exec "$BIN/agent-queue-merge-pr" --repo "$repo")
+      if [[ -n "$pr" ]]; then body+=(--pr "$pr"); else body+=(--branch "$branch"); fi
+      body+=(--from "$from")
+      ;;
+    push-prs)
+      body=(exec "$BIN/agent-queue-push-prs" --apply)
+      if [[ ${#onlys[@]} -gt 0 ]]; then for o in "${onlys[@]}"; do body+=(--only "$o"); done; fi
+      if [[ ${#wts_canon[@]} -gt 0 ]]; then for w in "${wts_canon[@]}"; do body+=(--worktree "$w"); done; fi
+      body+=(--from "$from")
+      ;;
+  esac
   tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
   {
     echo '#!/bin/bash'
     echo "# from: $from"
-    echo "# repo: $repo"
+    [[ -n "$repo" ]] && echo "# repo: $repo"
     echo "# run: $run"
     echo "# queued: $(date +%Y-%m-%dT%H:%M)"
     [[ -n "$dep" ]] && echo "# depends-on: $dep"
-    echo "exec $BIN/agent-queue-$run --repo $repo --pr $pr --from $from"
+    printf '%q' "${body[0]}"
+    i=1; while [[ $i -lt ${#body[@]} ]]; do printf ' %q' "${body[$i]}"; i=$((i + 1)); done
+    echo
   } >"$tmp"
   mv "$tmp" "$Q/$dest/$name"
-  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$run" || true
+  detail=$run
+  [[ -n "$branch" ]] && detail="$run branch $branch"
+  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$detail" || true
   echo "$Q/$dest/$name"
   exit 0
 fi

@@ -6,7 +6,7 @@ MERGE=${MERGE:-$HERE/../bin/agent-queue-merge-pr}
 T=$(mktemp -d); trap 'rm -rf "$T"; kill $SLEEPER 2>/dev/null' EXIT
 GIT=/opt/homebrew/bin/git
 S=$T/S
-export GIT S
+export GIT S AQ_SSH_INIT=
 PASS=0 FAIL=0
 check() { if eval "$2"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL: $1"; [ -n "${VERBOSE:-}" ] && sed 's/^/    | /' "$T/out"; fi; }
 sleep 600 & SLEEPER=$!
@@ -21,6 +21,7 @@ n=$(( $(cat "$S/n.$k" 2>/dev/null || echo 0) + 1 )); echo $n > "$S/n.$k"
 [ -f "$S/hook.$k.always" ] && bash "$S/hook.$k.always"
 case "$cmd" in
   "repo view") [ -f "$S/visfail" ] && exit 1; cat "$S/vis" ;;
+  "pr list") jq -r '.[].number' "$S/prlist.json" ;;
   "pr view") h=$(jq -r .headRefName "$S/pr.json")
     o=$($GIT -C "$ORIGIN" rev-parse --verify -q "$h")
     jq --arg o "$o" --arg m "$(cat "$S/mss" 2>/dev/null || echo CLEAN)" --arg mc "$(cat "$S/mc" 2>/dev/null)" \
@@ -51,6 +52,7 @@ setup() {
   $GIT -C "$T/work" worktree add -q "$T/wt/r/feat" feat
   echo PRIVATE > "$S/vis"
   echo '{"state":"OPEN","isDraft":false,"author":{"login":"RonenMars"},"baseRefName":"main","headRefName":"feat","isCrossRepository":false}' > "$S/pr.json"
+  echo '[{"number":7}]' > "$S/prlist.json"
   echo '[{"name":"ci","bucket":"pass"}]' > "$S/checks.json"
   echo '[{"status":"completed","conclusion":"success"}]' > "$S/mainruns.json"
   echo '[]' > "$S/stats.json"
@@ -60,7 +62,12 @@ feat_head() { $GIT -C "$ORIGIN" rev-parse feat; }
 run_merge() {
   GH=$T/bin/gh AGENT_QUEUE_DIR=$T/q AGENT_QUEUE_WORKTREES=$T/wt AGENT_QUEUE_NOTIFY=$T/notify \
   MERGE_POLL=0.05 MERGE_SETTLE=0 MERGE_TIMEOUT_FLOOR=1 MERGE_TIMEOUT_DEFAULT=2 AGENT_QUEUE_LOCK_POLL=0.05 \
-  MERGE_NOW=${NOW:-"1 0300"} "$MERGE" --repo o/r --pr 7 "$@" > "$T/out" 2>&1
+  AQ_SSH_INIT= MERGE_NOW=${NOW:-"1 0300"} "$MERGE" --repo o/r --pr 7 "$@" > "$T/out" 2>&1
+}
+run_merge_branch() {
+  GH=$T/bin/gh AGENT_QUEUE_DIR=$T/q AGENT_QUEUE_WORKTREES=$T/wt AGENT_QUEUE_NOTIFY=$T/notify \
+  MERGE_POLL=0.05 MERGE_SETTLE=0 MERGE_TIMEOUT_FLOOR=1 MERGE_TIMEOUT_DEFAULT=2 AGENT_QUEUE_LOCK_POLL=0.05 \
+  AQ_SSH_INIT= MERGE_NOW=${NOW:-"1 0300"} "$MERGE" --repo o/r --branch feat "$@" > "$T/out" 2>&1
 }
 merged() { [ -s "$S/margs" ]; }
 
@@ -69,6 +76,7 @@ setup
 "$MERGE" --repo 'bad repo' --pr 7 >/dev/null 2>&1; check "bad repo is refused" '[ $? = 2 ]'
 "$MERGE" --repo o/r --pr 7x >/dev/null 2>&1; check "non-numeric pr is refused" '[ $? = 2 ]'
 "$MERGE" --repo o/r >/dev/null 2>&1; check "missing pr is refused" '[ $? = 2 ]'
+"$MERGE" --repo o/r --pr 7 --branch feat >/dev/null 2>&1; check "pr and branch together are refused" '[ $? = 2 ]'
 
 # --- happy path, branch already up to date
 setup; before=$(feat_head)
@@ -80,6 +88,16 @@ check "nothing is pushed when up to date" '[ "$(feat_head)" = "$before" ]'
 check "merge is logged with the merge commit" 'jq -s -e "map(select(.event == \"merged\" and .pr == \"7\" and .repo == \"o/r\" and (.sha | length > 6))) | length == 1" $T/q/activity.jsonl >/dev/null'
 check "start alert names the repo and PR" 'grep -q "o/r" $T/notes && grep -q "7" $T/notes'
 check "lock is released" '[ ! -e $T/q/locks/o__r.lock ]'
+
+setup; before=$(feat_head)
+run_merge_branch; rc=$?
+check "--branch looks up the open PR and merges" '[ $rc = 0 ] && merged && grep -q -- "--match-head-commit $before" $S/margs'
+setup; echo '[]' > "$S/prlist.json"
+run_merge_branch; rc=$?
+check "--branch with no open PR stops" '[ $rc = 1 ] && grep -q "no open PR for branch feat" $T/out && ! merged'
+setup; echo '[{"number":7},{"number":8}]' > "$S/prlist.json"
+run_merge_branch; rc=$?
+check "--branch with two open PRs stops" '[ $rc = 1 ] && grep -q "no open PR for branch feat" $T/out && ! merged'
 
 # --- PR gates
 for case in 'state:.state="CLOSED"' 'draft:.isDraft=true' 'author:.author.login="someone"' 'fork:.isCrossRepository=true' 'head-is-base:.headRefName="main"'; do

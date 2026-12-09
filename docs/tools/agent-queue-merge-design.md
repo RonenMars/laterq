@@ -43,11 +43,13 @@ Consequences worth knowing:
 
 ```bash
 later --run merge-pr --repo <owner/name> --pr <number> [--at HH:MM] [--depends-on <job>]
+later --run merge-pr --repo <owner/name> --branch <name> [--at HH:MM] [--depends-on <job>]
+later --run push-prs --only <repo>/<slug> [--at HH:MM] [--from <who>]
 ```
 
-`--run` accepts only names from a short registry inside `bin/later` (first entry: `merge-pr`), the way `--cwd` is pinned to `~/dev/worktrees`.
-It writes a job whose body is `~/dotfiles/bin/agent-queue-merge-pr --repo <owner/name> --pr <number>`.
-`--repo` must match `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$` and `--pr` must be digits.
+`--run` accepts only names from a short registry inside `bin/later` (`merge-pr`, `push-prs`), the way `--cwd` is pinned to `~/dev/worktrees`.
+A merge job body is `~/dotfiles/bin/agent-queue-merge-pr --repo <owner/name> (--pr <n> | --branch <name>)`.
+`--repo` must match `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`; `--pr` must be digits; `--branch` is looked up at run time (`gh pr list --head --state open`) and the job stops if there is not exactly one open PR.
 To merge several PRs, queue one job each and chain them with `--depends-on` in dependency order; the runner then merges them one after another.
 
 ## Runner: per-repo concurrency

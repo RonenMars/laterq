@@ -19,6 +19,8 @@
 
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+init=${AQ_SSH_INIT-$HOME/dotfiles/shell/ssh-agent-init.sh}
+[[ -n "$init" && -f "$init" ]] && . "$init"
 
 Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
 CAP="${AGENT_QUEUE_CAP:-3}"

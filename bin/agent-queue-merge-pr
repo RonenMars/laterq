@@ -1,14 +1,14 @@
 #!/bin/bash
 # agent-queue-merge-pr — merge one PR: rebase if behind, wait for CI, squash-merge, verify main.
 #
-#   agent-queue-merge-pr --repo <owner/name> --pr <number> [--from <label>] [--print-timeout]
+#   agent-queue-merge-pr --repo <owner/name> (--pr <number> | --branch <name>) [--from <label>] [--print-timeout]
 #
 # Queued with `later --run merge-pr`. Design and rules: docs/tools/agent-queue-merge-design.md.
 # Any failed step logs "STOP: <why>" and exits 1; the runner files the job under failed/ and notifies.
 # It never resolves conflicts, retries CI, reverts, batches, or touches the main checkout.
 #
 # Test overrides: GH, GIT, AGENT_QUEUE_DIR, AGENT_QUEUE_WORKTREES, AGENT_QUEUE_NOTIFY, AGENT_QUEUE_LOCK,
-# MERGE_NOW ("<weekday 1-7> <HHMM>"), MERGE_POLL, MERGE_SETTLE, MERGE_TIMEOUT_FLOOR, MERGE_TIMEOUT_DEFAULT.
+# MERGE_NOW ("<weekday 1-7> <HHMM>"), MERGE_POLL, MERGE_SETTLE, MERGE_TIMEOUT_FLOOR, MERGE_TIMEOUT_DEFAULT, AQ_SSH_INIT.
 #
 # ponytail: CI on the new head is judged by `gh pr checks` plus a headRefOid == pushed-sha check after a
 # settle delay (the same approach as scripts/merge-loop.sh), not by check-run shas; macOS only (date -v, osascript).
@@ -26,19 +26,27 @@ FLOOR=${MERGE_TIMEOUT_FLOOR:-600}
 DEFAULT_TIMEOUT=${MERGE_TIMEOUT_DEFAULT:-1200}
 LOCKBIN=${AGENT_QUEUE_LOCK:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}
 
-REPO="" PR="" FROM="-" PRINT=0
+REPO="" PR="" BRANCH="" FROM="-" PRINT=0
 while [ $# -gt 0 ]; do
   case $1 in
     --repo) REPO=${2:-}; shift ;;
     --pr) PR=${2:-}; shift ;;
+    --branch) BRANCH=${2:-}; shift ;;
     --from) FROM=${2:-}; shift ;;
     --print-timeout) PRINT=1 ;;
+    -h|--help) echo "usage: agent-queue-merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--from <label>] [--print-timeout]"; exit 0 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
 [[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "--repo must be <owner/name>" >&2; exit 2; }
-[[ "$PR" =~ ^[0-9]+$ ]] || { echo "--pr must be a number" >&2; exit 2; }
+if [ -n "$PR" ] && [ -n "$BRANCH" ]; then echo "use --pr or --branch, not both" >&2; exit 2; fi
+if [ -z "$PR" ] && [ -z "$BRANCH" ]; then echo "--pr or --branch is required" >&2; exit 2; fi
+[[ -z "$PR" || "$PR" =~ ^[0-9]+$ ]] || { echo "--pr must be a number" >&2; exit 2; }
+[[ -z "$BRANCH" || "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "--branch must be a git branch name" >&2; exit 2; }
+
+init=${AQ_SSH_INIT-$HOME/dotfiles/shell/ssh-agent-init.sh}
+[[ -n "$init" && -f "$init" ]] && . "$init"
 
 gh() { "$GH" "$@"; }
 g() { "$GIT" -C "$wt" "$@"; }
@@ -86,6 +94,13 @@ ci_timeout() {
 
 TIMEOUT=$(ci_timeout)
 if [ "$PRINT" = 1 ]; then echo "$TIMEOUT"; exit 0; fi
+
+if [ -z "$PR" ]; then
+  nums=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[].number' 2>/dev/null) || nums=""
+  n=$(printf '%s\n' "$nums" | grep -c . || true)
+  [ "$n" = 1 ] || stop "no open PR for branch $BRANCH"
+  PR=$nums
+fi
 
 "$LOCKBIN" take "$REPO" --pid $$ --job "merge-pr-$PR" --timeout "$TIMEOUT" || stop "could not take the lock on $REPO"
 trap '"$LOCKBIN" release "$REPO" --pid $$ 2>/dev/null' EXIT
