@@ -4,6 +4,8 @@
 #   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>]
+#   later list
+#   later cancel <job> [--chain]
 #
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval.
 
@@ -36,10 +38,94 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>]
+  later list
+  later cancel <job> [--chain]
 
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
+list prints pending, inbox, and running as JSON lines. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
 EOF
 }
+
+alog() { "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" "$@" || true; }
+
+hdr() { sed -n "s/^# $1: //p" "$2" | head -1; }
+
+# Atomic move pending|inbox → cancelled/. Returns 1 if the job is not there (running, already cancelled, missing) or the runner claimed it.
+cancel_one() {
+  local job=$1
+  mkdir -p "$Q/cancelled"
+  if [[ -e "$Q/pending/$job" ]]; then
+    mv "$Q/pending/$job" "$Q/cancelled/$job" 2>/dev/null || return 1
+  elif [[ -e "$Q/inbox/$job" ]]; then
+    mv "$Q/inbox/$job" "$Q/cancelled/$job" 2>/dev/null || return 1
+  else
+    return 1
+  fi
+  alog cancelled --job "$job"
+  echo "$Q/cancelled/$job"
+}
+
+cmd_list() {
+  [[ $# -eq 0 ]] || die "list takes no arguments"
+  local pile f name due kind repo dep waiting
+  for pile in pending inbox running; do
+    for f in "$Q/$pile"/*.job; do
+      [[ -e "$f" ]] || continue
+      name=${f##*/}
+      due=${name%%_*}
+      kind=$(hdr run "$f"); [[ -n "$kind" ]] || kind=prompt
+      repo=$(hdr repo "$f")
+      dep=$(hdr depends-on "$f")
+      waiting=false
+      [[ -n "$dep" && -e "$Q/cancelled/$dep" ]] && waiting=true
+      jq -nc --arg name "$name" --arg pile "$pile" --arg due "$due" --arg kind "$kind" \
+        --arg repo "$repo" --arg depends_on "$dep" --argjson waiting_on_cancelled "$waiting" \
+        '{name:$name,pile:$pile,due:$due,kind:$kind,waiting_on_cancelled:$waiting_on_cancelled}
+         + (if $repo == "" then {} else {repo:$repo} end)
+         + (if $depends_on == "" then {} else {depends_on:$depends_on} end)'
+    done
+  done
+}
+
+cmd_cancel() {
+  local chain=0 job=
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --chain) chain=1; shift ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z "$job" ]] || die "cancel takes one job name"; job=$1; shift ;;
+    esac
+  done
+  [[ -n "$job" ]] || die "cancel needs a job file name"
+  [[ "$job" =~ ^[A-Za-z0-9._-]+\.job$ ]] || die "cancel needs a job file name"
+  cancel_one "$job" || die "not queued (pending or inbox): $job"
+  [[ $chain -eq 1 ]] || return 0
+  local changed=1 name pile f dep
+  local chainset=" $job "
+  while [[ $changed -eq 1 ]]; do
+    changed=0
+    for pile in pending inbox; do
+      for f in "$Q/$pile"/*.job; do
+        [[ -e "$f" ]] || continue
+        name=${f##*/}
+        [[ "$chainset" == *" $name "* ]] && continue
+        dep=$(hdr depends-on "$f")
+        [[ -n "$dep" && "$chainset" == *" $dep "* ]] || continue
+        chainset+="$name "
+        changed=1
+      done
+    done
+  done
+  for name in $chainset; do
+    [[ "$name" == "$job" ]] && continue
+    cancel_one "$name" || true   # runner claimed it: skip, do not fail the named cancel
+  done
+}
+
+case "${1:-}" in
+  list) shift; cmd_list "$@"; exit 0 ;;
+  cancel) shift; cmd_cancel "$@"; exit 0 ;;
+esac
 
 github_repo_of() {
   local u

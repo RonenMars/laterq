@@ -18,12 +18,12 @@ Any agent (Codex, Cursor, another Claude session, you) can add a task. Exactly o
 
 | Piece | Role |
 |---|---|
-| `bin/later` | The only producer interface: a shell command every agent can call |
+| `bin/later` | The only producer interface: a shell command every agent can call (enqueue, `list`, `cancel`) |
 | `bin/agent-queue-run` | Unchanged claim-and-run loop; gains a prompt-task dispatcher |
 | `~/.agent-queue/inbox/` | Optional holding area: `later --review` parks a task here until `/inbox` approves it |
 | `/inbox` skill (`ai-tools/claude/skills/inbox`) | Lists inbox tasks, shows each prompt in full and moves approved ones to `pending/`, rejected ones to `rejected/` |
 
-No MCP server: every agent already runs shell commands, so a CLI is the lowest common interface.
+No MCP server in this design: every agent already runs shell commands, so a CLI is the lowest common interface. An MCP wrap of `later` is a later follow-up; it would call the same verbs and must not become a second producer.
 
 ## Producer interface
 

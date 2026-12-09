@@ -62,6 +62,32 @@ check "push-prs logs a queued event" 'jq -s -e "map(select(.event == \"queued\" 
 check "prompt tasks log a queued event without the prompt" 'jq -s -e "map(select(.event == \"queued\" and (.detail | test(\"prompt task\")))) | length >= 1" $AL >/dev/null && ! grep -q "say hi" $AL'
 check "a refused --run logs nothing" 'n=$(wc -l < $AL); fails --run rm --repo o/r --pr 7; [ "$(wc -l < $AL)" = "$n" ]'
 
+# list / cancel (operator surface)
+ja=$(basename "$job")
+jb=$(basename "$job2")
+check "cancel mode 1 moves pending to cancelled/" '"$LATER" cancel "$ja"; [ -f "$T/q/cancelled/$ja" ] && [ ! -f "$T/q/pending/$ja" ] && [ ! -f "$T/q/failed/$ja" ]'
+check "cancel logs cancelled not notify" 'jq -s -e "map(select(.event == \"cancelled\" and .job == \"$ja\")) | length == 1" $AL >/dev/null'
+check "waiter stays pending after mode-1 cancel" '[ -f "$T/q/pending/$jb" ]'
+check "cancel of missing job is refused" 'fails cancel nosuch.job'
+mkdir -p "$T/q/running"
+: > "$T/q/running/running-now.job"
+check "cancel of running is refused" 'fails cancel running-now.job && [ -f "$T/q/running/running-now.job" ] && [ ! -f "$T/q/cancelled/running-now.job" ]'
+nlog=$(grep -c '"event":"cancelled"' "$AL" || true)
+fails cancel running-now.job
+check "refused cancel does not log cancelled" '[ "$(grep -c "\"event\":\"cancelled\"" "$AL" || true)" = "$nlog" ]'
+check "cancel of already-cancelled is refused" 'fails cancel "$ja"'
+
+check "list is JSON lines" '"$LATER" list | jq -e . >/dev/null'
+check "list flags waiter on cancelled" '"$LATER" list | jq -s -e "map(select(.name == \"$jb\" and .waiting_on_cancelled == true and .pile == \"pending\")) | length == 1" >/dev/null'
+check "list includes running read-only" '"$LATER" list | jq -s -e "map(select(.name == \"running-now.job\" and .pile == \"running\")) | length == 1" >/dev/null'
+check "list does not move running" '[ -f "$T/q/running/running-now.job" ]'
+
+jc=$("$LATER" --run merge-pr --repo o/r --pr 9 --depends-on "$jb" --from codex --at 21:15)
+jcn=$(basename "$jc")
+check "cancel --chain moves named and still-queued descendants" '"$LATER" cancel "$jb" --chain; [ -f "$T/q/cancelled/$jb" ] && [ -f "$T/q/cancelled/$jcn" ]'
+check "cancel --chain skips running" '"$LATER" cancel running-now.job --chain; [ -f "$T/q/running/running-now.job" ] && [ ! -f "$T/q/cancelled/running-now.job" ]'
+check "--help names list and cancel" '"$LATER" --help | grep -q list && "$LATER" --help | grep -q cancel'
+
 G=/opt/homebrew/bin/git
 mkdir -p "$T/o"
 $G init -q --bare -b main "$T/o/r.git"

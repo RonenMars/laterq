@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later --run queues scoped push-prs and merge-pr jobs; push-prs can be limited to chosen worktrees."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, and cancels jobs; --run covers scoped push-prs and merge-pr."
 ---
 
 # Agent queue
@@ -23,7 +23,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`) or a registered script (`--run merge-pr` / `--run push-prs`); `--review` holds a prompt in `inbox/` for `/inbox`; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`) or a registered script (`--run merge-pr` / `--run push-prs`); `--review` holds a prompt in `inbox/` for `/inbox`; `later list` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 
 ## A job
 
@@ -37,7 +37,7 @@ later --run push-prs --only tb-mobile/pr1726 --at 18:40 --from cursor
 
 Queued runs use `--permission-mode dontAsk`, so only the fixed allowlist works; git commands additionally need the worktree to be trusted by Claude Code (open `claude` in it once). See `docs/tools/agent-queue-phase2-design.md`.
 
-A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails.
+A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails. A dependency in `cancelled/` is neither: the waiter stays in pending or inbox and does not run.
 
 A job whose time passed while the Mac slept runs on wake. Jobs run concurrently per key: a job's key is its `# repo: <owner/name>` header, or `_default` without one, so jobs for different repos run at the same time while jobs for one key run one at a time in timestamp order, and at most 3 run at once (`AGENT_QUEUE_CAP` changes that).
 Each running job has `running/<name>.pid`; a job whose pid is dead after a crash or reboot is moved to `failed/` with a notification on the next tick, so one crash cannot block a key.
@@ -94,10 +94,21 @@ The block message names the owner file, and it clears when the job finishes or i
 `scripts/test-block-risky-bash.sh` covers it (override: `AGENT_QUEUE_LOCK_BIN`), and `scripts/test-agent-queue-push-prs-lock.sh` covers the push script's use of the lock.
 The work-profile copy of the hook (`port-io-work/ai-tools/claude/scripts/block-risky-bash.js`) is a separate file and does not have the rule yet.
 
+## List and cancel
+
+`later list` prints one JSON object per line for every job in `pending/`, `inbox/`, and `running/` (running is read-only). Fields: `name`, `pile`, `due` (stamp from the filename), `kind` (`prompt` or a `--run` name), `repo` and `depends_on` when present, and `waiting_on_cancelled` when the dependency is in `cancelled/`.
+
+`later cancel <job>` moves a job from `pending/` or `inbox/` to `cancelled/` with an atomic `mv`. Success is: gone from pending and inbox, present in `cancelled/`, activity event `cancelled`. It is not filed as `failed/` (that would fail waiters) and not as inbox `rejected/` (that is `/inbox` reject). A job already in `running/`, `done/`, `failed/`, or `cancelled/` is refused; the runner winning the claim is the same refusal. Cancel never kills a running job.
+
+`later cancel <job> --chain` also cancels still-queued (pending or inbox) dependents, found by a forward scan of `# depends-on:`. A descendant already in `running/` is skipped.
+
+Any agent that can enqueue with `later` can list and cancel. `--from` is still a label, not permission.
+
 ## Activity log and daily report
 
 Every script appends one JSON line to `~/.agent-queue/activity.jsonl` through `bin/agent-queue-log` (best effort: a log failure never fails a job).
-Events: `queued`, `started`, `done`, `failed`, `merged`, `stopped`, `pushed`, `lock-taken`, `lock-stale`, `lock-released`.
+Events: `queued`, `started`, `done`, `failed`, `cancelled`, `merged`, `stopped`, `pushed`, `lock-taken`, `lock-stale`, `lock-released`.
+The daily report still only mails finished jobs and pushes; a cancel is recorded on the activity log and is not an extra notification.
 `bin/agent-queue-log old` counts lines older than 31 days; `archive` moves them to `archive/activity-<YYYY-MM>.jsonl`.
 The runner only asks (an inbox note, once a month) and never archives by itself.
 

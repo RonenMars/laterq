@@ -96,6 +96,13 @@ HDR=()
 mkdir -p "$T/q/done"; : > "$T/q/done/${PAST}_first.job"
 tick
 check "job runs once its dependency is done" 'wait_for "[ -e $T/q/done/${PAST}_second.job ]"'
+fresh
+HDR=("# depends-on: ${PAST}_first.job")
+job ${PAST}_second o/x "true"
+HDR=()
+mkdir -p "$T/q/cancelled"; : > "$T/q/cancelled/${PAST}_first.job"
+tick; sleep 0.3
+check "job waits when its dependency is cancelled" '[ -e $T/q/pending/${PAST}_second.job ] && [ ! -e $T/q/failed/${PAST}_second.job ] && [ ! -e $T/q/done/${PAST}_second.job ]'
 
 # 8. a dead pid is failed and frees the key; a live one holds it
 fresh
