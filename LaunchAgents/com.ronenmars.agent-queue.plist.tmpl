@@ -26,9 +26,10 @@
 
     <key>EnvironmentVariables</key>
     <dict>
-        <!-- launchd starts with a minimal PATH; jobs shell out to git, gh, claude, codex. -->
+        <!-- launchd starts with a minimal PATH; jobs shell out to git, gh, claude, codex.
+             ~/.local/bin first: it holds the fixed-path claude (docs/tools/claude-pin.md). -->
         <key>PATH</key>
-        <string>/opt/homebrew/bin:__HOME__/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
 </dict>
 </plist>
