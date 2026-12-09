@@ -216,5 +216,8 @@ setup; jq -nc '[{headSha:"a",startedAt:"2026-11-20T10:00:00Z",updatedAt:"2026-11
 run_merge --print-timeout
 check "a commit lasts from its earliest start to its latest update" '[ "$(jq -r .avgSeconds $T/q/ci-stats/o__r.json)" = 300 ]'
 
+# the gh() wrapper calls "$GH"; a plain default of "gh" would resolve to the wrapper itself and segfault (exit 139)
+check "GH defaults to an absolute path, so the gh() wrapper cannot call itself" '[ "$(/bin/bash -c "GH=\${GH:-/opt/homebrew/bin/gh}; gh() { \"\$GH\" \"\$@\"; }; gh --version >/dev/null 2>&1; echo \$?")" = 0 ] && /usr/bin/grep -q "^GH=\${GH:-/" bin/agent-queue-merge-pr'
+
 echo "agent-queue-merge-pr: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

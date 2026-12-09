@@ -16,7 +16,7 @@
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-GH=${GH:-gh}
+GH=${GH:-/opt/homebrew/bin/gh}   # absolute: the gh() wrapper below would call itself if this were plain "gh"
 GIT=${GIT:-/opt/homebrew/bin/git}
 Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
 WT_ROOT=${AGENT_QUEUE_WORKTREES:-$HOME/dev/worktrees}
@@ -96,9 +96,12 @@ TIMEOUT=$(ci_timeout)
 if [ "$PRINT" = 1 ]; then echo "$TIMEOUT"; exit 0; fi
 
 if [ -z "$PR" ]; then
-  nums=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[].number' 2>/dev/null) || nums=""
+  lookup_err=$(mktemp)
+  nums=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number --jq '.[].number' 2>"$lookup_err"); lookup_rc=$?
   n=$(printf '%s\n' "$nums" | grep -c . || true)
-  [ "$n" = 1 ] || stop "no open PR for branch $BRANCH"
+  # keep gh's exit code and stderr: a transient API or auth failure used to read as "no open PR"
+  lookup_msg=$(head -c 300 "$lookup_err" | tr '\n' ' '); rm -f "$lookup_err"
+  [ "$n" = 1 ] || stop "no open PR for branch $BRANCH (found $n, gh exit $lookup_rc, stderr: ${lookup_msg:-none})"
   PR=$nums
 fi
 

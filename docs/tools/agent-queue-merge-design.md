@@ -136,6 +136,16 @@ Every step that fails stops the job, files it under `failed/`, raises a macOS no
 10. **Verify main.** Poll the workflow runs on the base branch for that merge commit (`gh run list --branch <base> --commit <sha>`) until they all conclude, up to the timeout. Require `success`. A failure here is reported loudly and left for you: the script never reverts. Repos using semantic-release also create a `chore(release)` commit after a `feat:` or `fix:` merge; only the squash commit's own runs are checked.
 11. **Record and release.** Log the PR, shas, durations and result to `~/.agent-queue/logs/<job>.log`; release the lock.
 
+## Incident 2026-12-09: every merge job stopped at the PR lookup
+
+All real `merge-pr` jobs logged `STOP: no open PR for branch ...` although the PRs existed, and none had ever succeeded (0 in `done/`, 6 in `failed/`).
+The cause was the wrapper `gh() { "$GH" "$@"; }` with `GH` defaulting to `gh`: bash resolves the expanded name `gh` to the function again, recurses until it crashes with a segmentation fault (exit 139), and `2>/dev/null` hid the crash, so the empty result read as "no open PR".
+The suite always sets `GH` to the fake's absolute path, so it never exercised the default; that is the real-`gh` gap this document already lists under the verification plan.
+
+- `GH` now defaults to `/opt/homebrew/bin/gh`, as `GIT` already does, and a suite case fails if the default goes back to a bare `gh`.
+- The lookup keeps gh's exit code and stderr and puts them in the STOP line, so a transient API or auth failure can no longer pass as "no open PR".
+- Other jobs that call `gh` as a plain command are unaffected; only this script defines the wrapper.
+
 ## Not in scope
 
 - Resolving rebase conflicts, retrying a failed CI run, or reverting a bad merge.
