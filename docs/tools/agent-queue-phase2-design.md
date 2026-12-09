@@ -61,6 +61,8 @@ The runner needs no new format: it still runs a script. `depends-on` is the one 
 - `--max-turns` is not in `claude --help` (checked 2026-11-18), so the budget cap is the hard stop: `later --budget` defaults to 2 and is capped at 5.
 - One job at a time (unchanged), so a long task delays the rest. Background execution is a later change.
 
+Since 2026-12-09 the allowlist and `dontAsk` are no longer the whole limit: a probe showed user settings widen a headless run, so prompt jobs also run `--restricted` in a sandbox, and of the user's hooks only the two commit guards still apply. See "Prompt-job guard-rail" in `agent-queue.md`.
+
 ## Why dontAsk, and the trust catch
 
 `~/.claude/settings.json` sets `defaultMode: auto`, and a headless run inherits it. In auto mode a classifier approved `touch denied.txt` even though it was not on the allowlist, so the list was advisory. With `--permission-mode dontAsk` anything not on the list is denied (tested: `touch` and `curl` denied, `.git/hooks/pre-commit` write denied).

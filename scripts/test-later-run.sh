@@ -45,7 +45,12 @@ jobw=$("$LATER" --run push-prs --worktree "$T/root/r/w" --from cursor); rc=$?
 check "push-prs --worktree queues" '[ $rc = 0 ] && grep -q -- "--worktree" $jobw && grep -q -- "--apply" $jobw'
 check "a prompt with --run is refused" 'fails --run merge-pr --repo o/r --pr 7 "do it"'
 check "--cwd with --run is refused" 'fails --run merge-pr --repo o/r --pr 7 --cwd $T/root/r/w'
-check "--review with --run is refused" 'fails --run merge-pr --repo o/r --pr 7 --review'
+jr=$("$LATER" --run merge-pr --repo o/r --pr 7 --review 2>"$T/err"); rc=$?
+check "--review holds a --run job in inbox/" '[ $rc = 0 ] && [ "$(dirname $jr)" = $T/q/inbox ] && grep -qx "# run: merge-pr" $jr'
+check "--review on a --run job prints the approval hint" 'grep -q "/inbox" $T/err'
+check "a --run job without --review prints no hint" '"$LATER" --run merge-pr --repo o/r --pr 6 2>&1 >/dev/null | grep -c . | grep -qx 0'
+check "list shows the held script job with its kind" '"$LATER" list | jq -s -e "map(select(.name == \"$(basename $jr)\" and .pile == \"inbox\" and .kind == \"merge-pr\")) | length == 1" >/dev/null'
+check "--help offers --review on --run" '"$LATER" --help | grep -- "--run merge-pr" | grep -q -- "--review"'
 check "--repo without --run is refused" 'fails --repo o/r --cwd $T/root/r/w "hello"'
 check "bad --from is refused" 'fails --run merge-pr --repo o/r --pr 7 --from "a b"'
 check "bad --depends-on is refused" 'fails --run merge-pr --repo o/r --pr 7 --depends-on "../x"'
@@ -96,6 +101,46 @@ $G -C "$T/seed" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
 $G -C "$T/seed" worktree add -q -b feat "$T/root/r/real"
 jobr=$("$LATER" --run push-prs --only r/real --from cursor)
 check "push-prs writes the origin as the runner key" 'grep -qx "# repo: o/r" $jobr'
+
+# Guard-rail: run a generated prompt job against a stub claude and inspect what it would launch.
+mkdir -p "$T/stub"
+printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "$ARGS_OUT"\n' > "$T/stub/claude"; chmod +x "$T/stub/claude"
+W=$(cd "$T/root/r/real" && pwd -P); GD=$(cd "$T/seed/.git" && pwd -P)
+echo "# rules" > "$W/CLAUDE.md"
+gj=$("$LATER" --cwd "$W" --from codex --budget 3 "say hi")
+arg() { grep -x -A1 -- "$1" "$T/args" | tail -1; }   # the value that follows a flag
+ARGS_OUT=$T/args PATH="$T/stub:$PATH" SSH_AUTH_SOCK=/tmp/agent.sock bash "$gj"; rc=$?
+S=$(arg --settings)
+check "guarded job runs and is valid shell" '[ $rc = 0 ] && bash -n $gj'
+check "prompt reaches claude intact" '[ "$(arg -p)" = "say hi" ]'
+check "run ignores user and project settings" 'grep -qx -- --restricted $T/args'
+check "run loads no MCP servers" 'grep -qx -- --strict-mcp-config $T/args'
+check "run keeps the shell tool so the git allowlist applies" '[ "$(arg --tools)" = "Read,Grep,Glob,Edit,Write,Bash" ]'
+check "allowlist is unchanged" '[ "$(arg --allowedTools)" = "Read,Grep,Glob,Edit,Write,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)" ]'
+check "git-dir edits stay denied" '[ "$(arg --disallowedTools)" = "Edit(.git/**),Edit(**/.git/**)" ]'
+check "dontAsk and the budget are still passed" '[ "$(arg --permission-mode)" = dontAsk ] && [ "$(arg --max-budget-usd)" = 3 ]'
+check "sandbox is on" 'jq -e ".sandbox.enabled == true" <<<"$S" >/dev/null'
+check "sandbox has no unsandboxed retry" 'jq -e ".sandbox.allowUnsandboxedCommands == false" <<<"$S" >/dev/null'
+check "run refuses to start without the sandbox" 'jq -e ".sandbox.failIfUnavailable == true" <<<"$S" >/dev/null'
+check "sandboxed commands are not auto-allowed" 'jq -e ".sandbox.autoAllowBashIfSandboxed == false" <<<"$S" >/dev/null'
+check "network is off except the ssh-agent socket" 'jq -e ".sandbox.network == {allowUnixSockets: [\"/tmp/agent.sock\"]}" <<<"$S" >/dev/null'
+check "home is hidden from the shell" 'jq -e ".sandbox.filesystem.denyRead == [\"~/\"]" <<<"$S" >/dev/null'
+check "worktree, git dir and git config are readable" 'jq -e --arg w "$W" --arg g "$GD" ".sandbox.filesystem.allowRead == [\$w, \$g, \"~/.gitconfig\", \"~/.gitconfig-local\", \"~/.gitignore_global\", \"~/dotfiles/git\"]" <<<"$S" >/dev/null'
+check "sandbox adds no write allowance" 'jq -e ".sandbox.filesystem | has(\"allowWrite\") | not" <<<"$S" >/dev/null'
+check "no co-author trailer" 'jq -e ".includeCoAuthoredBy == false" <<<"$S" >/dev/null'
+check "commit guards run as hooks" 'jq -e "[.hooks.PreToolUse[] | select(.matcher == \"Bash\") | .hooks[].command] == [\"~/.claude/bin/node ~/.claude/scripts/block-coauthor.js\", \"~/.claude/bin/node ~/.claude/scripts/block-invalid-commit.js\"]" <<<"$S" >/dev/null'
+check "worktree CLAUDE.md is appended" '[ "$(arg --append-system-prompt-file)" = CLAUDE.md ]'
+rm "$W/CLAUDE.md"
+ARGS_OUT=$T/args PATH="$T/stub:$PATH" bash -c 'unset SSH_AUTH_SOCK; bash "$1"' _ "$gj"
+check "no CLAUDE.md, no append flag" '! grep -q -- --append-system-prompt-file $T/args && grep -qx -- --restricted $T/args'
+check "no agent socket, no socket allowance" 'jq -e ".sandbox.network.allowUnixSockets == []" <<<"$(arg --settings)" >/dev/null'
+$G init -q "$T/root/r/plain"; P=$(cd "$T/root/r/plain" && pwd -P)
+ARGS_OUT=$T/args PATH="$T/stub:$PATH" bash "$("$LATER" --cwd "$P" "say hi")"
+check "a plain clone's git dir is given as an absolute path" 'jq -e --arg g "$P/.git" ".sandbox.filesystem.allowRead[1] == \$g" <<<"$(arg --settings)" >/dev/null'
+mkdir -p "$T/nojq"; printf '#!/bin/bash\nexit 1\n' > "$T/nojq/jq"; chmod +x "$T/nojq/jq"; rm -f "$T/args"
+ARGS_OUT=$T/args PATH="$T/nojq:$T/stub:$PATH" bash "$gj"; rc=$?
+check "settings that cannot be built stop the job before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
+check "job file holds no home path" '! grep -qF "$HOME/" $gj'
 
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

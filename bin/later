@@ -2,22 +2,23 @@
 # later — queue a Claude Code task from any agent. Claude Code is the only thing that runs it.
 #
 #   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
-#   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>]
-#   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>]
+#   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
+#   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later list
 #   later cancel <job> [--chain]
 #
-# --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval.
+# --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval unless --review.
 
-# Writes a .job into ~/.agent-queue/pending/ (no approval step); --review puts it in inbox/ instead,
-# where it waits for `/inbox`. Prints the job path.
+# Writes a .job into ~/.agent-queue/pending/ (no approval step); --review puts it, prompt or --run, in inbox/
+# instead, where it waits for `/inbox`. Prints the job path.
 # Design: docs/tools/agent-queue-phase2-design.md.
 #
 # Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN.
 # ponytail: no approval by default (owner's choice, 2026-11-18): any agent that can run a shell can queue a
 # Claude run with edit and commit rights inside ~/dev/worktrees. --from is a label, not authentication.
-# ponytail: the tool allowlist below is fixed; widen it here, not per job. dontAsk makes it a hard limit:
-# without it the run inherits the user's defaultMode (auto here) and a classifier approves off-list commands.
+# ponytail: the tool allowlist below is fixed; widen it here, not per job. dontAsk alone is not a hard limit:
+# user settings merge into a plain run (their allow rules and additionalDirectories let it run python3 and
+# write anywhere under ~/dev), so a prompt job runs --restricted with its own settings; see the guard-rail below.
 
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -36,12 +37,13 @@ usage() {
 later — queue a Claude Code prompt or a registered script for the agent-queue runner.
 
   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
-  later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>]
-  later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>]
+  later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
+  later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later list
   later cancel <job> [--chain]
 
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
+--review holds the job, prompt or --run, in inbox/ until /inbox approves it.
 list prints pending, inbox, and running as JSON lines. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
 EOF
 }
@@ -161,7 +163,6 @@ prompt="$*"
 if [[ -n "$run" ]]; then
   [[ " $RUNS " == *" $run "* ]] || die "--run must be one of: $RUNS"
   [[ -z "$prompt" && -z "$cwd" ]] || die "--run takes no prompt and no --cwd"
-  [[ "$dest" == pending ]] || die "--run cannot be combined with --review"
   case "$run" in
     merge-pr)
       [[ ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "merge-pr does not take --only or --worktree"
@@ -271,6 +272,7 @@ if [[ -n "$run" ]]; then
   [[ -n "$branch" ]] && detail="$run branch $branch"
   "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$detail" || true
   echo "$Q/$dest/$name"
+  [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
   exit 0
 fi
 
@@ -285,10 +287,26 @@ tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
   echo "# budget-usd: $budget"
   [[ -n "$dep" ]] && echo "# depends-on: $dep"
   printf 'cd %q || exit 1\n' "$dir"
+  # Guard-rail, built when the job runs (the ssh-agent socket path changes per agent start). --restricted drops
+  # user and project settings and confines the file tools to the worktree; the sandbox does the same for the
+  # shell (git and the repo's own hooks): network off, home unreadable except this worktree, its git dir and
+  # git's config. Only the commit rules are carried over from user settings.
+  cat <<'EOF'
+settings=$(jq -nc --arg wt "$PWD" --arg git "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" --arg sock "${SSH_AUTH_SOCK:-}" '{
+  includeCoAuthoredBy: false,
+  hooks: {PreToolUse: [{matcher: "Bash", hooks: [
+    {type: "command", command: "~/.claude/bin/node ~/.claude/scripts/block-coauthor.js"},
+    {type: "command", command: "~/.claude/bin/node ~/.claude/scripts/block-invalid-commit.js"}]}]},
+  sandbox: {enabled: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, failIfUnavailable: true,
+    network: {allowUnixSockets: ([$sock] - [""])},
+    filesystem: {denyRead: ["~/"], allowRead: [$wt, $git, "~/.gitconfig", "~/.gitconfig-local", "~/.gitignore_global", "~/dotfiles/git"]}}
+}') || exit 1
+[[ -f CLAUDE.md ]] && md=(--append-system-prompt-file CLAUDE.md)   # --restricted loads no CLAUDE.md
+EOF
   echo "claude -p \"\$(cat <<'$tag'"
   printf '%s\n' "$prompt"
   echo "$tag"
-  echo ")\" --allowedTools '$TOOLS' --disallowedTools '$DENY' --permission-mode dontAsk --max-budget-usd $budget </dev/null"
+  echo ")\" --restricted --strict-mcp-config --tools 'Read,Grep,Glob,Edit,Write,Bash' --allowedTools '$TOOLS' --disallowedTools '$DENY' --permission-mode dontAsk --settings \"\$settings\" \"\${md[@]}\" --max-budget-usd $budget </dev/null"
 } >"$tmp"
 mv "$tmp" "$Q/$dest/$name"   # the runner globs *.job, so a half-written file is never claimed
 

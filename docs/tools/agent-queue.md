@@ -23,7 +23,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`) or a registered script (`--run merge-pr` / `--run push-prs`); `--review` holds a prompt in `inbox/` for `/inbox`; `later list` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`) or a registered script (`--run merge-pr` / `--run push-prs`); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 
 ## A job
 
@@ -35,7 +35,7 @@ A failure raises a macOS notification.
 later --run push-prs --only tb-mobile/pr1726 --at 18:40 --from cursor
 ```
 
-Queued runs use `--permission-mode dontAsk`, so only the fixed allowlist works; git commands additionally need the worktree to be trusted by Claude Code (open `claude` in it once). See `docs/tools/agent-queue-phase2-design.md`.
+Queued prompt runs use `--permission-mode dontAsk` and the guard-rail below; git commands additionally need the worktree to be trusted by Claude Code (open `claude` in it once). See `docs/tools/agent-queue-phase2-design.md`.
 
 A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails. A dependency in `cancelled/` is neither: the waiter stays in pending or inbox and does not run.
 
@@ -44,6 +44,31 @@ Each running job has `running/<name>.pid`; a job whose pid is dead after a crash
 The plist sets `AbandonProcessGroup`, which keeps the background jobs alive after the 60-second tick exits; re-render the plist (`scripts/render-templates.sh`) and reload the agent to pick it up.
 `scripts/test-agent-queue-run.sh` tests this against a throwaway queue directory.
 A long job now delays only later jobs with the same key.
+
+## Prompt-job guard-rail
+
+Added 2026-12-09. Before it, a prompt job ran `claude -p` with an allowlist and `dontAsk` only, and a probe run showed that was not a limit: user settings merge into a headless run, so `additionalDirectories: ~/dev` and the user's allow rules let the job read and write files outside its worktree with the file tools and run `python3`.
+
+A prompt job now builds its own settings when it runs and launches with:
+
+| Flag or setting | Effect |
+|---|---|
+| `--restricted` | User, project and local settings are not loaded, so neither the user's allow rules nor a worktree's `.claude/settings.json` can widen the run; the file tools are confined to the worktree |
+| `--strict-mcp-config` | No MCP servers. Without it a restricted run still loaded every server: 579k tokens and $2.32 for three turns, past a $1 cap |
+| `--tools 'Read,Grep,Glob,Edit,Write,Bash'` | `--restricted` removes the shell tool unless it is named; the allowlist still limits it to `git status|diff|log|add|commit` |
+| `sandbox.enabled`, `allowUnsandboxedCommands: false`, `failIfUnavailable: true` | Every shell command, git's hooks included, runs sandboxed, with no unsandboxed retry and no run when the sandbox cannot start |
+| `sandbox.autoAllowBashIfSandboxed: false` | Being sandboxed does not approve a command; the allowlist still decides |
+| `sandbox.network.allowUnixSockets: [$SSH_AUTH_SOCK]` | Network off except the ssh-agent socket, which a signed commit needs. The path changes per agent start, which is why the settings are built at run time and not by `later` |
+| `sandbox.filesystem.denyRead: ["~/"]` with `allowRead` | The shell cannot read home except the worktree, its git directory, `~/.gitconfig`, `~/.gitconfig-local`, `~/.gitignore_global` and `~/dotfiles/git` (the links' targets). Writes need no entry: the sandbox allows the worktree and its shared git directory, minus `hooks/` and `config` |
+| `includeCoAuthoredBy: false`, hooks `block-coauthor.js` and `block-invalid-commit.js` | The commit rules that user settings carried and `--restricted` drops. No other user hook runs in a job |
+| `--append-system-prompt-file CLAUDE.md` | Only when the worktree root has one: `--restricted` loads no `CLAUDE.md`. The global one stays out |
+
+Edits to `.git/`, `.husky/` and `.claude/` are denied as protected paths under `dontAsk`. If `jq` or the settings build fails the job exits before `claude` starts.
+
+Verified by a real run of a `later`-generated job in a scratch worktree (2026-12-09): the Read and Write tools were refused outside the worktree, `python3` was denied, edits to `.husky/pre-commit` and `.claude/settings.json` were denied, `git diff --output=<outside path>` failed with `Operation not permitted`, a badly titled commit was blocked by the hook, and a signed commit succeeded (`Good "git" signature`) while the repo's pre-commit hook found the network, an outside read, an outside write and `.git/hooks` all blocked.
+`scripts/test-later-run.sh` runs a generated job against a stub `claude` and asserts the flags and the settings JSON.
+
+Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs the network or files under home (an nvm node, `~/.npm`, a cache) fails, and the job's commit fails with it; the job log shows the hook's error.
 
 ## `agent-queue-push-prs`
 
@@ -78,8 +103,9 @@ The runner and the push/merge scripts source `shell/ssh-agent-init.sh` (override
 
 ## Merging a PR from the queue
 
-`bin/agent-queue-merge-pr --repo <owner/name> (--pr <number> | --branch <name>)` is a plain job body; queue it with `later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at HH:MM] [--from <who>] [--depends-on <job>]` (`scripts/test-later-run.sh`; the script's own tests are `scripts/test-agent-queue-merge-pr.sh` and `scripts/test-agent-queue-lock.sh`).
+`bin/agent-queue-merge-pr --repo <owner/name> (--pr <number> | --branch <name>)` is a plain job body; queue it with `later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at HH:MM] [--from <who>] [--depends-on <job>] [--review]` (`scripts/test-later-run.sh`; the script's own tests are `scripts/test-agent-queue-merge-pr.sh` and `scripts/test-agent-queue-lock.sh`).
 `--branch` looks up the open PR for that head when the job runs and stops if there is not exactly one, so a public-repo merge can be queued before 18:30 and chained with `--depends-on` onto a `push-prs` job that will open the PR. `--run` takes a registered script name only (`RUNS` in `bin/later`: `merge-pr`, `push-prs`), no prompt and no `--cwd`; arguments are regex-checked, and a merge job file carries `# repo: <owner/name>` so the runner serialises jobs per repo. Two merges are two jobs: queue the second with `--depends-on` the first.
+`--review` (since 2026-12-09) holds a `--run` job in `inbox/` like a prompt job, so a merge or push can wait for `/inbox` approval instead of queueing being the approval; `/inbox` shows a script job's `# run:` header and its `exec` line.
 It takes `~/.agent-queue/locks/<owner>__<repo>.lock` first, so a second merge in the same repo waits (up to the CI timeout) or fails.
 It waits for CI up to `max(2 x average CI time, 10 min)`; the average comes from the last 45 days of workflow runs and is cached in `~/.agent-queue/ci-stats/<owner>__<repo>.json` for 45 days (`--print-timeout` shows the value).
 Every refusal logs `STOP: <reason>` and exits 1, which files the job under `failed/` with a notification.
