@@ -2,22 +2,26 @@
 # later — queue a Claude Code task from any agent. Claude Code is the only thing that runs it.
 #
 #   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
+#   later --token <name> ...   any of the forms above or below, as a remote caller (see TOKENS below)
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later list [--pile pending|inbox|running|done|failed]
-#   later move <job> --at HH:MM|YYYY-MM-DDTHH:MM
-#   later cancel <job> [--chain]
+#   later move <job> --at HH:MM|YYYY-MM-DDTHH:MM [--token <name>]
+#   later cancel <job> [--chain] [--token <name>]
 #
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval unless --review.
 # --kind queues a prompt that gets a kind's tools instead of a worktree's (see KINDS below): web-test drives one
 # Chrome browser on the kind's hosts and has no file or shell tool.
+# --token names a remote caller's entry in the policy file: the job types it may queue, its budget cap, and whether
+# its jobs skip inbox/ (they wait there unless the entry says review: false). move and cancel then touch only the
+# jobs queued with that token. No --token is a local caller with no limit beyond the ones below.
 
 # Writes a .job into ~/.agent-queue/pending/ (no approval step); --review puts it, prompt or --run, in inbox/
 # instead, where it waits for `/inbox`. Prints the job path.
 # Design: docs/tools/agent-queue-phase2-design.md.
 #
-# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN, AQ_KINDS,
+# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN, AQ_POLICY,
 # AQ_NOW (epoch seconds that list counts the last day back from).
 # ponytail: no approval by default (owner's choice, 2026-11-18): any agent that can run a shell can queue a
 # Claude run with edit and commit rights inside ~/dev/worktrees. --from is a label, not authentication.
@@ -35,7 +39,8 @@ DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cove
 MAX_BUDGET=5
 RUNS='merge-pr push-prs'   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$HOME/dotfiles/bin}"
-KINDS="${AQ_KINDS:-$HOME/dotfiles/config/agent-queue/kinds.json}"   # kind registry for --kind: browser, hosts, tools
+POLICY="${AQ_POLICY:-$HOME/dotfiles/config/agent-queue/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
+token=
 
 die() { echo "later: $*" >&2; exit 2; }
 usage() {
@@ -47,9 +52,12 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later list [--pile pending|inbox|running|done|failed]
-  later move <job> --at HH:MM|YYYY-MM-DDTHH:MM
-  later cancel <job> [--chain]
+  later move <job> --at HH:MM|YYYY-MM-DDTHH:MM [--token <name>]
+  later cancel <job> [--chain] [--token <name>]
 
+--token <name> queues, moves or cancels as a remote caller: the policy file's entry for the name says which job types
+(prompt, merge-pr, push-prs, a kind) it may queue and its budget cap; its jobs wait in inbox/ unless the entry says
+review: false; move and cancel take only its own jobs. No --token: a local caller.
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
 --kind takes a prompt and no --cwd: web-test works in the one Chrome browser the kinds file names, on localhost pages only.
 --review holds the job, prompt, --run or --kind, in inbox/ until /inbox approves it.
@@ -61,6 +69,16 @@ EOF
 alog() { "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" "$@" || true; }
 
 hdr() { sed -n "s/^# $1: //p" "$2" | head -1; }
+
+# A token's policy entry; refuses a name the policy file does not list. Call as: tp=$(token_policy "$t") || exit 2
+token_policy() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "--token may only contain letters, digits, . _ -"
+  jq -ec --arg t "$1" '.tokens[$t] | objects' "$POLICY" 2>/dev/null || die "unknown token: $1"
+}
+# The token a job was queued with, read from its header lines only, so a prompt line cannot claim one.
+job_token() { awk 'NR > 1 && !/^# / { exit } sub(/^# token: /, "") { print; exit }' "$1"; }
+# With --token, a caller may change only the jobs queued with that token.
+owns() { [[ -z "$token" || "$(job_token "$1")" == "$token" ]]; }
 
 # Atomic move pending|inbox → cancelled/. Returns 1 if the job is not there (running, already cancelled, missing) or the runner claimed it.
 cancel_one() {
@@ -106,14 +124,15 @@ cmd_list() {
       jq -nc --arg name "$name" --arg pile "$pile" --arg due "$due" --arg kind "$kind" \
         --arg repo "$repo" --arg depends_on "$dep" --argjson waiting_on_cancelled "$waiting" \
         --argjson waiting_on_dependency "$blocked" --arg from "$(hdr from "$f")" --arg budget "$(hdr budget-usd "$f")" \
-        --arg cwd "$(hdr cwd "$f")" --arg finished "$finished" \
+        --arg cwd "$(hdr cwd "$f")" --arg finished "$finished" --arg token "$(job_token "$f")" \
         '{name:$name,pile:$pile,due:$due,kind:$kind,waiting_on_cancelled:$waiting_on_cancelled,waiting_on_dependency:$waiting_on_dependency}
          + (if $repo == "" then {} else {repo:$repo} end)
          + (if $depends_on == "" then {} else {depends_on:$depends_on} end)
          + (if $from == "" then {} else {from:$from} end)
          + (if $budget == "" then {} else {budget_usd:($budget | tonumber? // $budget)} end)
          + (if $cwd == "" then {} else {cwd:$cwd} end)
-         + (if $finished == "" then {} else {finished:$finished} end)'
+         + (if $finished == "" then {} else {finished:$finished} end)
+         + (if $token == "" then {} else {token:$token} end)'
     done
   done
 }
@@ -138,17 +157,20 @@ cmd_move() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --at) at=${2:-}; shift 2 ;;
+      --token) token=${2:-}; shift 2 ;;
       -*) die "unknown option $1" ;;
       *) [[ -z "$job" ]] || die "move takes one job name"; job=$1; shift ;;
     esac
   done
   [[ "$job" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}_[A-Za-z0-9._-]+\.job$ ]] || die "move needs a job file name"
   [[ -n "$at" ]] || die "move needs --at"
+  [[ -z "$token" ]] || token_policy "$token" >/dev/null || exit 2
   local stamp new pile= p f tmp
   stamp=$(stamp_at "$at") || exit 2
   new="${stamp}_${job#*_}"
   for p in pending inbox; do [[ -e "$Q/$p/$job" ]] && pile=$p; done
   [[ -n "$pile" ]] || die "not queued (pending or inbox): $job"
+  owns "$Q/$pile/$job" || die "not queued with token $token: $job"
   [[ "$new" == "$job" ]] && { echo "$Q/$pile/$job"; return 0; }
   for p in pending inbox running done failed cancelled; do
     [[ ! -e "$Q/$p/$new" ]] || die "$new already exists in $p/"
@@ -174,12 +196,19 @@ cmd_cancel() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --chain) chain=1; shift ;;
+      --token) token=${2:-}; shift 2 ;;
       -*) die "unknown option $1" ;;
       *) [[ -z "$job" ]] || die "cancel takes one job name"; job=$1; shift ;;
     esac
   done
   [[ -n "$job" ]] || die "cancel needs a job file name"
   [[ "$job" =~ ^[A-Za-z0-9._-]+\.job$ ]] || die "cancel needs a job file name"
+  if [[ -n "$token" ]]; then
+    token_policy "$token" >/dev/null || exit 2
+    for f in "$Q/pending/$job" "$Q/inbox/$job"; do
+      [[ ! -e "$f" ]] || owns "$f" || die "not queued with token $token: $job"
+    done
+  fi
   cancel_one "$job" || die "not queued (pending or inbox): $job"
   [[ $chain -eq 1 ]] || return 0
   local changed=1 name pile f dep
@@ -193,6 +222,7 @@ cmd_cancel() {
         [[ "$chainset" == *" $name "* ]] && continue
         dep=$(hdr depends-on "$f")
         [[ -n "$dep" && "$chainset" == *" $dep "* ]] || continue
+        owns "$f" || continue   # another caller's dependent stays, waiting on a cancelled job
         chainset+="$name "
         changed=1
       done
@@ -230,6 +260,7 @@ while [[ $# -gt 0 ]]; do
     --review) dest=inbox; shift ;;
     --run) run=${2:-}; shift 2 ;;
     --kind) kind=${2:-}; shift 2 ;;
+    --token) token=${2:-}; shift 2 ;;
     --repo) repo=${2:-}; shift 2 ;;
     --pr) pr=${2:-}; shift 2 ;;
     --branch) branch=${2:-}; shift 2 ;;
@@ -245,12 +276,12 @@ prompt="$*"
 if [[ -n "$kind" ]]; then
   [[ -z "$run$cwd$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "--kind takes a prompt only: no --cwd, no --run and none of its options"
   [[ -n "$prompt" ]] || die "missing prompt"
-  k=$(jq -ec --arg k "$kind" '.[$k] | objects' "$KINDS" 2>/dev/null) ||
-    die "--kind must be one of: $(jq -r 'keys | join(" ")' "$KINDS" 2>/dev/null)"
+  k=$(jq -ec --arg k "$kind" '.kinds[$k] | objects' "$POLICY" 2>/dev/null) ||
+    die "--kind must be one of: $(jq -r '.kinds | keys | join(" ")' "$POLICY" 2>/dev/null)"
   # These values go into the job's command line and its hook command, so plain characters only. bash checks the
   # joined text: its ^ and $ span the whole string, jq's stop at a line break.
   kdev=$(jq -er '.browser.deviceId | strings' <<<"$k") && [[ "$kdev" =~ ^[A-Za-z0-9-]+$ ]] ||
-    die "kind $kind has no browser deviceId in $KINDS yet (docs/tools/agent-queue.md, Job kinds)"
+    die "kind $kind has no browser deviceId in $POLICY yet (docs/tools/agent-queue.md, Job kinds)"
   kname=$(jq -er '.browser.name | strings' <<<"$k") && [[ "$kname" =~ ^[A-Za-z0-9._-]+$ ]] || die "kind $kind: browser name must be a plain word"
   khosts=$(jq -er '.hosts | join(",")' <<<"$k" 2>/dev/null) && [[ "$khosts" =~ ^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$ ]] || die "kind $kind: hosts must be a list of plain host names"
   ktools=$(jq -er '.tools | join(",")' <<<"$k" 2>/dev/null) && [[ "$ktools" =~ ^[a-z_]+(,[a-z_]+)*$ ]] || die "kind $kind: tools must be a list of Chrome tool names"
@@ -278,8 +309,21 @@ else
 fi
 [[ "$from" =~ ^[A-Za-z0-9._-]+$ ]] || die "--from may only contain letters, digits, . _ -"
 [[ -z "$dep" || "$dep" =~ ^[A-Za-z0-9._-]+\.job$ ]] || die "--depends-on must be a job file name"
+limit=$MAX_BUDGET
+if [[ -n "$token" ]]; then
+  tp=$(token_policy "$token") || exit 2
+  jtype=${kind:-${run:-prompt}}
+  jq -e --arg j "$jtype" '.allow | arrays | any(.[]; . == $j)' <<<"$tp" >/dev/null || die "token $token may not queue $jtype jobs"
+  tcap=$(jq -r '.max_budget_usd // empty' <<<"$tp")
+  if [[ -n "$tcap" ]]; then
+    [[ "$tcap" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v c="$tcap" -v m="$MAX_BUDGET" 'BEGIN { exit !(c <= m) }' ||
+      die "token $token: max_budget_usd in $POLICY must be a number of dollars, at most $MAX_BUDGET"
+    [[ -n "$run" ]] || limit=$tcap   # a script job spends no model budget
+  fi
+  jq -e '.review == false' <<<"$tp" >/dev/null || dest=inbox
+fi
 [[ "$budget" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget must be a number of dollars"
-awk -v b="$budget" -v m="$MAX_BUDGET" 'BEGIN { exit !(b > 0 && b <= m) }' || die "--budget must be above 0 and at most $MAX_BUDGET"
+awk -v b="$budget" -v m="$limit" 'BEGIN { exit !(b > 0 && b <= m) }' || die "--budget must be above 0 and at most $limit"
 
 root=$(cd "$ROOT" 2>/dev/null && pwd -P) || die "$ROOT does not exist"
 if [[ -n "$kind" ]]; then :
@@ -352,6 +396,7 @@ if [[ -n "$run" ]]; then
     echo "# from: $from"
     [[ -n "$repo" ]] && echo "# repo: $repo"
     echo "# run: $run"
+    [[ -n "$token" ]] && echo "# token: $token"
     echo "# queued: $(date +%Y-%m-%dT%H:%M)"
     [[ -n "$dep" ]] && echo "# depends-on: $dep"
     printf '%q' "${body[0]}"
@@ -361,7 +406,7 @@ if [[ -n "$run" ]]; then
   mv "$tmp" "$Q/$dest/$name"
   detail=$run
   [[ -n "$branch" ]] && detail="$run branch $branch"
-  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$detail" || true
+  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$detail${token:+, token $token}" || true
   echo "$Q/$dest/$name"
   [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
   exit 0
@@ -377,6 +422,7 @@ if [[ -n "$kind" ]]; then
     echo '#!/bin/bash'
     echo "# from: $from"
     echo "# kind: $kind"
+    [[ -n "$token" ]] && echo "# token: $token"
     echo "# queued: $(date +%Y-%m-%dT%H:%M)"
     echo "# budget-usd: $budget"
     [[ -n "$dep" ]] && echo "# depends-on: $dep"
@@ -400,7 +446,7 @@ EOF
     echo 'exit $rc'
   } >"$tmp"
   mv "$tmp" "$Q/$dest/$name"
-  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --from "$from" --detail "$kind task, $dest" || true
+  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --from "$from" --detail "$kind task, $dest${token:+, token $token}" || true
   echo "$Q/$dest/$name"
   [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
   exit 0
@@ -410,6 +456,7 @@ fi
   echo '#!/bin/bash'
   echo "# from: $from"
   echo "# cwd: $dir"
+  [[ -n "$token" ]] && echo "# token: $token"
   echo "# queued: $(date +%Y-%m-%dT%H:%M)"
   echo "# budget-usd: $budget"
   [[ -n "$dep" ]] && echo "# depends-on: $dep"
@@ -441,7 +488,7 @@ EOF
 } >"$tmp"
 mv "$tmp" "$Q/$dest/$name"   # the runner globs *.job, so a half-written file is never claimed
 
-"$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --from "$from" --detail "prompt task, $dest" || true
+"$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --from "$from" --detail "prompt task, $dest${token:+, token $token}" || true
 echo "$Q/$dest/$name"
 [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
 exit 0

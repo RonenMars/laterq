@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file."
 ---
 
 # Agent queue
@@ -23,8 +23,8 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
-| `config/agent-queue/kinds.json` | The job kinds `later --kind` accepts: per kind, the browser (name and `deviceId`), the hosts it may open and the Chrome tools it gets |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `config/agent-queue/policy.json` | `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
 | `bin/agent-queue-chrome-gate` | Hook of a kind job: refuses every tool until the job has selected the kind's browser, any other browser, and `navigate` to a host outside the kind's list |
 
 ## A job
@@ -87,7 +87,7 @@ Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs 
 ## Job kinds
 
 Added 2026-12-10. A kind is a third job shape beside the prompt job and the script job: a prompt that gets a fixed set of tools instead of a worktree.
-The kinds live in `config/agent-queue/kinds.json`; `later --kind <name> "<prompt>"` refuses a name that is not in it and lists the ones that are.
+The kinds live under `kinds` in `config/agent-queue/policy.json` (until step 4 of the later-queue MCP design, `config/agent-queue/kinds.json`); `later --kind <name> "<prompt>"` refuses a name that is not in it and lists the ones that are.
 One kind exists: `web-test`, a prompt that works in one Chrome browser, on local pages only.
 
 ```bash
@@ -97,13 +97,14 @@ later --kind web-test --at 21:15 --from cursor "Open http://localhost:3000/ and 
 A kind takes a prompt only: no `--cwd`, no `--run` and none of its options. `--at`, `--from`, `--depends-on`, `--budget` and `--review` work as for a prompt job.
 The job carries a `# kind:` header and no `# repo:`, so kind jobs share the `_default` key with prompt jobs and run one at a time.
 
-### The kinds file
+### The kinds in the policy file
 
 ```json
-{ "web-test": {
+{ "kinds": { "web-test": {
     "browser": { "name": "Jobs", "deviceId": "00000000-..." },
     "hosts": ["localhost", "127.0.0.1"],
-    "tools": ["list_connected_browsers", "select_browser", "navigate", "..."] } }
+    "tools": ["list_connected_browsers", "select_browser", "navigate", "..."] } },
+  "tokens": {} }
 ```
 
 - `browser.deviceId` is the id of the one browser the job may use, and `browser.name` is what the job and its error messages call it. While the id is empty `later --kind web-test` refuses, so emptying it turns the kind off.
@@ -139,7 +140,7 @@ A job that ends without having selected its browser fails, whatever `claude` ret
 
 1. Open a window of the Chrome profile to use; it needs the Claude extension, signed in with the same Claude account. For the no-login limit, add a new profile (`jobs-test`) and sign in to nothing else there.
 2. Ask a Claude Code session to list the connected browsers; the id that appears when the window opens is the one. The same id sits in that profile's `Local Extension Settings` folder, which tells two browsers apart.
-3. Put it in `browser.deviceId`, and the profile's name in `browser.name`, in `config/agent-queue/kinds.json` and commit.
+3. Put it in `browser.deviceId`, and the profile's name in `browser.name`, under `kinds` in `config/agent-queue/policy.json` and commit.
 
 ### Verified and not
 
@@ -147,7 +148,7 @@ A job that ends without having selected its browser fails, whatever `claude` ret
 A mutant check broke each rule once (72 mutants over `later` and the gate): all were caught, two only after a test was tightened.
 
 A real run (2026-12-10) of a job whose browser was not connected: `tabs_context_mcp` and `navigate` came back with the gate's "first call select_browser" refusal, and the job failed with exit 1.
-A rehearsal the same day went through the real queue: a job queued with `later --kind web-test`, its kinds file pointed (through the `AQ_KINDS` test override) at a browser that was already connected, was started by the launchd runner on the next tick and finished in 49 seconds. The test page's server recorded a POST (`alpha`), a PUT (`beta`) and a DELETE, all from the browser.
+A rehearsal the same day went through the real queue: a job queued with `later --kind web-test`, its kinds file pointed (through the `AQ_KINDS` test override, now `AQ_POLICY`) at a browser that was already connected, was started by the launchd runner on the next tick and finished in 49 seconds. The test page's server recorded a POST (`alpha`), a PUT (`beta`) and a DELETE, all from the browser.
 
 The real run, also 2026-12-10, used the tracked kinds file and the `Jobs` profile: queued at 11:34:56, started by the launchd runner on the next tick, done by 11:35:53, with the same POST, PUT and DELETE in the server's log, and the tab it opened closed again.
 
@@ -209,7 +210,7 @@ The work-profile copy of the hook (`port-io-work/ai-tools/claude/scripts/block-r
 
 - `name`, `pile`, `due` (stamp from the filename), `kind` (`prompt`, a `--run` name or a `--kind` name).
 - `waiting_on_cancelled`: the dependency is in `cancelled/`. `waiting_on_dependency`: the job has a dependency that is not in `done/` (still queued, running, failed or cancelled), so the runner will not start it yet.
-- When the job file has them: `repo`, `depends_on`, `from` (the `--from` label), `budget_usd` (a number), `cwd` (a prompt job's worktree).
+- When the job file has them: `repo`, `depends_on`, `from` (the `--from` label), `budget_usd` (a number), `cwd` (a prompt job's worktree), `token` (the `--token` it was queued with).
 - `finished`, for `done/` and `failed/` only: local `YYYY-MM-DDTHH:MM` when the runner renamed the job into that pile. It is the file's ctime, because a rename keeps the mtime (checked on this Mac's APFS on 2026-12-10); anything that later changes the file's inode, such as a `chmod`, moves it.
 
 `later list --pile pending|inbox|running|done|failed` prints one pile only; `done` and `failed` still mean the last 24 hours. Prompt text never appears in list output.
@@ -222,7 +223,30 @@ A dependent finds its dependency by file name, so after the rename `move` rewrit
 
 `later cancel <job> --chain` also cancels still-queued (pending or inbox) dependents, found by a forward scan of `# depends-on:`. A descendant already in `running/` is skipped.
 
-Any agent that can enqueue with `later` can list, move and cancel. `--from` is still a label, not permission.
+Any agent that can enqueue with `later` can list, move and cancel. `--from` is still a label, not permission. With `--token`, move and cancel take only that token's jobs (see Tokens).
+
+## Tokens
+
+Added 2026-12-10 (stage 1, step 4 of the later-queue MCP design). A token names a remote caller: the MCP door (step 5, not built) will authenticate a request and pass the caller's name to `later --token <name>`. The name is an identity, not a secret, so it may sit in the tracked policy file. A caller with no `--token` is local and keeps every rule above unchanged.
+
+The `tokens` object of `config/agent-queue/policy.json` holds one entry per name. It ships empty, so every `--token` is refused until an entry is added.
+
+```json
+"tokens": {
+  "chat-client": { "allow": ["prompt", "web-test"], "max_budget_usd": 1 },
+  "merge-bot": { "allow": ["merge-pr"], "review": false }
+}
+```
+
+- `allow`: the job types the token may queue, by the name `later list` shows as `kind`: `prompt`, `merge-pr`, `push-prs`, or a kind such as `web-test`. A missing or non-list `allow` grants nothing.
+- `max_budget_usd`: the token's cap on `--budget`, at most the global $5; without it the global cap applies. It does not apply to `--run` jobs, which spend no model budget. A cap that is not a number or is above $5 refuses the job.
+- `review`: a token's jobs wait in `inbox/` for `/inbox` unless the entry says `review: false` (the boolean). `--review` still holds a job of a `review: false` token.
+
+`later` refuses a token name that is not a plain word (letters, digits, `.`, `_`, `-`), a name the file does not list or lists with a value that is not an object, a job type not in `allow`, and a budget over the cap. A token job carries a `# token: <name>` header line, its `queued` activity event says `token <name>` in `detail`, and `later list` shows the `token` field.
+
+`later list` ignores tokens: every caller sees the whole queue, which holds no prompt text. `later move <job> ... --token <name>` and `later cancel <job> ... --token <name>` refuse a job that was not queued with that token, and a token taken out of the file can no longer touch its old jobs. A job's token is read from its header lines only, so a prompt line that reads `# token: ...` claims nothing. `cancel --chain --token <name>` skips dependents that are not the token's, along with their own dependents; those stay queued and `list` flags them `waiting_on_cancelled`. A token's `move` still rewrites the `# depends-on:` line of other callers' dependents, as a local move does, so they follow the job to its new name.
+
+Test override: `AQ_POLICY` points `later` at another policy file (it replaced `AQ_KINDS`).
 
 ## Activity log and daily report
 

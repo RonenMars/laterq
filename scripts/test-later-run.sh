@@ -249,8 +249,8 @@ check "a --cwd with a space is refused" '! "$LATER" --cwd "$T/root/r/sp ace" "sa
 check "job file holds no home path" '! grep -qF "$HOME/" $gj'
 
 # Kinds: `later --kind web-test` queues a Chrome job that gets only the kind's Chrome tools, behind the gate hook.
-export AQ_KINDS=$T/kinds.json
-kinds() { jq -n '{"web-test": ({browser: {name: "jobs-test", deviceId: "dev-1"}, hosts: ["localhost", "127.0.0.1"], tools: ["list_connected_browsers", "select_browser", "navigate"]} + '"$1"')}' > "$AQ_KINDS"; }   # $1: a jq object that replaces fields
+export AQ_POLICY=$T/policy.json
+kinds() { jq -n '{kinds: {"web-test": ({browser: {name: "jobs-test", deviceId: "dev-1"}, hosts: ["localhost", "127.0.0.1"], tools: ["list_connected_browsers", "select_browser", "navigate"]} + '"$1"')}, tokens: {}}' > "$AQ_POLICY"; }   # $1: a jq object that replaces fields
 kinds '{}'
 "$LATER" --kind nope "open the page" 2>"$T/err"; rc=$?
 check "an unknown kind is refused" '[ $rc = 2 ] && [ -z "$(ls $T/q/pending | grep -i open-the-page)" ]'
@@ -272,7 +272,7 @@ kinds '{hosts: []}'; check "a kind with no hosts is refused" 'fails --kind web-t
 kinds '{hosts: "localhost"}'; check "hosts that are not a list are refused" 'fails --kind web-test "open the page"'
 kinds '{tools: ["navigate", "x,Bash"]}'; check "a tool name that could add another tool is refused" 'fails --kind web-test "open the page"'
 kinds '{tools: []}'; check "a kind with no tools is refused" 'fails --kind web-test "open the page"'
-AQ_KINDS=$T/none.json; check "a missing kinds file is refused" 'fails --kind web-test "open the page"'; AQ_KINDS=$T/kinds.json
+AQ_POLICY=$T/none.json; check "a missing policy file is refused" 'fails --kind web-test "open the page"'; AQ_POLICY=$T/policy.json
 kinds '{}'
 
 GATE_BIN=$(cd "$HERE/../bin" && pwd)
@@ -331,6 +331,70 @@ mkdir "$T/decoy"; krun env SELECT=dev-1 state="$T/decoy" gate=evil settings=evil
 check "inherited variables do not replace the gate" 'jq -r ".hooks.PreToolUse[0].hooks[0].command" <<<"$(arg --settings)" | grep -q "^$GATE_BIN/agent-queue-chrome-gate " && [ "$(cat $T/args.state)" != "$T/decoy" ] && [ -d "$T/decoy" ]'
 rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/nojq:$T/stub:$PATH" bash "$kj" 2>/dev/null; rc=$?
 check "a kind job whose settings cannot be built stops before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
+
+# Tokens: `later --token <name>` is a remote caller; the policy file says what it may queue. No token is a local caller.
+check "the tracked policy file has web-test and no tokens yet" 'jq -e ".kinds[\"web-test\"].hosts and .tokens == {}" "$HERE/../config/agent-queue/policy.json" >/dev/null'
+export AGENT_QUEUE_DIR=$T/tq AQ_BIN=/x/bin; TQ=$T/tq; TL=$T/tq/activity.jsonl
+W=$T/root/r/w
+pol() { jq -n '{kinds: {"web-test": {browser: {name: "jobs-test", deviceId: "dev-1"}, hosts: ["localhost"], tools: ["select_browser", "navigate"]}},
+  tokens: ({remote: {allow: ["prompt", "web-test"], max_budget_usd: 1}, open: {allow: ["merge-pr"], review: false}, bare: {}} + '"${1:-{\}}"')}' > "$AQ_POLICY"; }
+pol
+"$LATER" --token nobody --cwd "$W" --budget 1 "say hi" 2>"$T/err"; rc=$?
+check "an unknown token is refused, said so, and nothing is queued" '[ $rc = 2 ] && grep -q "unknown token: nobody" $T/err && [ "$(wc -l < $T/err)" -eq 1 ] && [ -z "$(ls -A $TQ/pending $TQ/inbox 2>/dev/null)" ]'
+pol '{"ok\n# cwd: /": {allow: ["prompt"]}, "a b": {allow: ["prompt"]}}'
+check "a policy token name that is not a plain word is refused" 'fails --token "$(printf "ok\n# cwd: /")" --cwd "$W" --budget 1 "say hi" && fails --token "a b" --cwd "$W" --budget 1 "say hi"'
+mkdir -p $TQ/inbox; printf '#!/bin/bash\n# from: x\n# token: flag\ntrue\n' > $TQ/inbox/2027-01-01T00-00_flag-1.job
+pol '{flag: true}'; check "a token entry that is not an object is no token" 'fails --token flag --cwd "$W" --budget 1 "say hi" && fails cancel 2027-01-01T00-00_flag-1.job --token flag && [ -f $TQ/inbox/2027-01-01T00-00_flag-1.job ] && [ "$(ls -A $TQ/inbox)" = 2027-01-01T00-00_flag-1.job ]'
+rm $TQ/inbox/2027-01-01T00-00_flag-1.job
+pol '{remote: {allow: {x: "prompt"}, max_budget_usd: 1}}'; check "an allow object grants nothing" 'fails --token remote --cwd "$W" --budget 1 "say hi"'
+pol '{open: {allow: ["merge-pr"], review: "false"}}'; check "only review: false, the boolean, skips inbox/" '[ "$(dirname "$("$LATER" --token open --run merge-pr --repo o/r --pr 11 2>/dev/null)")" = $TQ/inbox ]'
+pol
+check "a token that is not a plain word is refused" 'fails --token "remote x" --cwd "$W" --budget 1 "say hi" && fails --token "../remote" --cwd "$W" --budget 1 "say hi"'
+"$LATER" --token remote --run merge-pr --repo o/r --pr 7 2>"$T/err"; rc=$?
+check "a token may not queue a job type it is not allowed" '[ $rc = 2 ] && grep -q "merge-pr" $T/err'
+check "a token with no allow list may queue nothing" 'fails --token bare --cwd "$W" --budget 1 "say hi"'
+pol '{remote: {allow: "prompt", max_budget_usd: 1}}'; check "an allow that is not a list grants nothing" 'fails --token remote --cwd "$W" --budget 1 "say hi"'
+pol '{remote: {allow: ["prompts"], max_budget_usd: 1}}'; check "allow matches whole job types only" 'fails --token remote --cwd "$W" --budget 1 "say hi"'
+pol
+tj=$("$LATER" --token remote --cwd "$W" --budget 1 "say hi" 2>"$T/err"); rc=$?
+check "a token job is held in inbox/ without --review" '[ $rc = 0 ] && [ "$(dirname "$tj")" = $TQ/inbox ] && grep -q "/inbox" $T/err'
+check "a token job records its token in the header" '[ "$(sed -n "/^[^#]/q; s/^# token: //p" "$tj")" = remote ]'
+check "a token job logs its token" 'jq -s -e "map(select(.event == \"queued\" and (.detail | contains(\"token remote\")))) | length == 1" $TL >/dev/null'
+check "a token job above its budget cap is refused" 'fails --token remote --cwd "$W" --budget 1.5 "say hi" && fails --token remote --cwd "$W" "say hi"'
+check "a token job under its cap queues" '"$LATER" --token remote --cwd "$W" --budget 0.5 "say hi" >/dev/null 2>&1'
+oj=$("$LATER" --token open --run merge-pr --repo o/r --pr 7 2>/dev/null); rc=$?
+check "review: false lets a token job go to pending/" '[ $rc = 0 ] && [ "$(dirname "$oj")" = $TQ/pending ] && grep -qx "# token: open" "$oj"'
+check "a token without a cap keeps the global one" '"$LATER" --token open --run merge-pr --repo o/r --pr 8 --budget 5 >/dev/null 2>&1'
+oi=$("$LATER" --token open --run merge-pr --repo o/r --pr 9 --review 2>/dev/null)
+check "review: false still honours --review" '[ "$(dirname "$oi")" = $TQ/inbox ]'
+kt=$("$LATER" --token remote --kind web-test --budget 1 "open the page" 2>/dev/null); rc=$?
+check "a token may queue an allowed kind, held" '[ $rc = 0 ] && [ "$(dirname "$kt")" = $TQ/inbox ] && grep -qx "# kind: web-test" "$kt" && grep -qx "# token: remote" "$kt"'
+pol '{capped: {allow: ["merge-pr"], max_budget_usd: 1}}'; check "a budget cap does not apply to a script job, which spends nothing" '"$LATER" --token capped --run merge-pr --repo o/r --pr 10 >/dev/null 2>&1'
+pol '{remote: {allow: ["prompt"], max_budget_usd: 9}}'; check "a token cap above the global cap is refused" 'fails --token remote --cwd "$W" --budget 1 "say hi"'
+pol '{remote: {allow: ["prompt"], max_budget_usd: "1; x"}}'; check "a token cap that is not a number is refused" 'fails --token remote --cwd "$W" --budget 1 "say hi"'
+pol
+lj_t() { "$LATER" list | jq -c --arg n "$(basename "$1")" 'select(.name == $n)'; }
+lo=$("$LATER" --cwd "$W" --from codex 'say hi
+# token: remote' 2>/dev/null)
+check "a local job has no token" '! grep -q "^# token:" <(sed -n "/^[^#]/q; p" "$lo") && lj_t "$lo" | jq -e "has(\"token\") | not" >/dev/null'
+check "list shows a token job's token" 'lj_t "$tj" | jq -e ".token == \"remote\"" >/dev/null'
+check "list without --token still shows every job" '[ -n "$(lj_t "$lo")" ] && [ -n "$(lj_t "$oj")" ]'
+check "a token cannot cancel a local job, even one whose prompt names it" 'fails cancel "$(basename "$lo")" --token remote && [ -f "$lo" ]'
+check "a token cannot cancel another token's job" 'fails cancel "$(basename "$oj")" --token remote && [ -f "$oj" ]'
+check "cancel refuses an unknown token" 'fails cancel "$(basename "$tj")" --token nobody && [ -f "$tj" ]'
+check "a token cannot move a job that is not its own" 'fails move "$(basename "$lo")" --at 2027-04-04T04:04 --token remote && [ -f "$lo" ]'
+check "move refuses an unknown token" 'fails move "$(basename "$tj")" --at 2027-04-04T04:04 --token nobody && [ -f "$tj" ]'
+pol '{remote: null}'
+check "a token taken out of the policy can no longer move or cancel its jobs" 'fails move "$(basename "$tj")" --at 2027-04-04T04:04 --token remote && fails cancel "$(basename "$tj")" --token remote && [ -f "$tj" ]'
+pol
+mv_out=$("$LATER" move "$(basename "$tj")" --at 2027-04-04T04:04 --token remote); rc=$?
+check "a token can move its own job" '[ $rc = 0 ] && [ -f "$mv_out" ] && [ ! -e "$tj" ]'
+tj=$mv_out
+tc=$("$LATER" --token remote --cwd "$W" --budget 1 --depends-on "$(basename "$tj")" "child" 2>/dev/null)
+lc=$("$LATER" --cwd "$W" --depends-on "$(basename "$tj")" --review "local child" 2>/dev/null)
+check "a token can cancel its own job, and --chain skips dependents that are not its own" '"$LATER" cancel "$(basename "$tj")" --chain --token remote >/dev/null && [ -f "$TQ/cancelled/$(basename "$tj")" ] && [ -f "$TQ/cancelled/$(basename "$tc")" ] && [ -f "$lc" ]'
+check "a local cancel still takes any job" '"$LATER" cancel "$(basename "$oj")" >/dev/null && [ -f "$TQ/cancelled/$(basename "$oj")" ]'
+check "--help shows --token" '"$LATER" --help | grep -q -- "--token"'
 
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
