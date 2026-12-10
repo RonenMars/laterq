@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later queues, lists, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only."
 ---
 
 # Agent queue
@@ -23,7 +23,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 | `config/agent-queue/kinds.json` | The job kinds `later --kind` accepts: per kind, the browser (name and `deviceId`), the hosts it may open and the Chrome tools it gets |
 | `bin/agent-queue-chrome-gate` | Hook of a kind job: refuses every tool until the job has selected the kind's browser, any other browser, and `navigate` to a host outside the kind's list |
 
@@ -203,20 +203,31 @@ The block message names the owner file, and it clears when the job finishes or i
 `scripts/test-block-risky-bash.sh` covers it (override: `AGENT_QUEUE_LOCK_BIN`), and `scripts/test-agent-queue-push-prs-lock.sh` covers the push script's use of the lock.
 The work-profile copy of the hook (`port-io-work/ai-tools/claude/scripts/block-risky-bash.js`) is a separate file and does not have the rule yet.
 
-## List and cancel
+## List, move and cancel
 
-`later list` prints one JSON object per line for every job in `pending/`, `inbox/`, and `running/` (running is read-only). Fields: `name`, `pile`, `due` (stamp from the filename), `kind` (`prompt` or a `--run` name), `repo` and `depends_on` when present, and `waiting_on_cancelled` when the dependency is in `cancelled/`.
+`later list` prints one JSON object per line for every job in `pending/`, `inbox/`, and `running/` (running is read-only), then for the jobs that landed in `done/` or `failed/` in the last 24 hours. `cancelled/` is not listed. Fields:
+
+- `name`, `pile`, `due` (stamp from the filename), `kind` (`prompt`, a `--run` name or a `--kind` name).
+- `waiting_on_cancelled`: the dependency is in `cancelled/`. `waiting_on_dependency`: the job has a dependency that is not in `done/` (still queued, running, failed or cancelled), so the runner will not start it yet.
+- When the job file has them: `repo`, `depends_on`, `from` (the `--from` label), `budget_usd` (a number), `cwd` (a prompt job's worktree).
+- `finished`, for `done/` and `failed/` only: local `YYYY-MM-DDTHH:MM` when the runner renamed the job into that pile. It is the file's ctime, because a rename keeps the mtime (checked on this Mac's APFS on 2026-12-10); anything that later changes the file's inode, such as a `chmod`, moves it.
+
+`later list --pile pending|inbox|running|done|failed` prints one pile only; `done` and `failed` still mean the last 24 hours. Prompt text never appears in list output.
+
+`later move <job> --at HH:MM|YYYY-MM-DDTHH:MM` gives a pending or inbox job a new due time. The due time is the file name's stamp, so a move is a rename within the same pile (`inbox/` stays held), keeping the slug and the random suffix; `--at` reads the same as when queueing (`HH:MM` already passed today means tomorrow). It refuses a job in `running/` or not queued, a missing or bad `--at`, and a new name that already exists in any pile. Moving to the job's own time changes nothing. Activity event: `moved`, with the new name as `job` and `from <old name>` as `detail`.
+
+A dependent finds its dependency by file name, so after the rename `move` rewrites the `# depends-on:` header line of every pending or inbox job that named the old file (the first such line only, so a prompt that quotes the text is left alone). Each dependent is taken out of its pile while it is rewritten, so `/inbox` or `cancel` cannot catch it half-written; one that `/inbox` or `cancel` takes first is skipped and keeps the old name. Dependents keep their own times, and a dependent due before its dependency's new time waits for it, as before. Finished and cancelled jobs are history and are not rewritten. Added 2026-12-10 (stage 1, step 3 of the later-queue MCP design).
 
 `later cancel <job>` moves a job from `pending/` or `inbox/` to `cancelled/` with an atomic `mv`. Success is: gone from pending and inbox, present in `cancelled/`, activity event `cancelled`. It is not filed as `failed/` (that would fail waiters) and not as inbox `rejected/` (that is `/inbox` reject). A job already in `running/`, `done/`, `failed/`, or `cancelled/` is refused; the runner winning the claim is the same refusal. Cancel never kills a running job.
 
 `later cancel <job> --chain` also cancels still-queued (pending or inbox) dependents, found by a forward scan of `# depends-on:`. A descendant already in `running/` is skipped.
 
-Any agent that can enqueue with `later` can list and cancel. `--from` is still a label, not permission.
+Any agent that can enqueue with `later` can list, move and cancel. `--from` is still a label, not permission.
 
 ## Activity log and daily report
 
 Every script appends one JSON line to `~/.agent-queue/activity.jsonl` through `bin/agent-queue-log` (best effort: a log failure never fails a job).
-Events: `queued`, `started`, `done`, `failed`, `cancelled`, `merged`, `stopped`, `pushed`, `lock-taken`, `lock-stale`, `lock-released`.
+Events: `queued`, `started`, `done`, `failed`, `cancelled`, `moved`, `merged`, `stopped`, `pushed`, `lock-taken`, `lock-stale`, `lock-released`.
 The daily report still only mails finished jobs and pushes; a cancel is recorded on the activity log and is not an extra notification.
 `bin/agent-queue-log old` counts lines older than 31 days; `archive` moves them to `archive/activity-<YYYY-MM>.jsonl`.
 The runner only asks (an inbox note, once a month) and never archives by itself.

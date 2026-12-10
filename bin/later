@@ -5,7 +5,8 @@
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
-#   later list
+#   later list [--pile pending|inbox|running|done|failed]
+#   later move <job> --at HH:MM|YYYY-MM-DDTHH:MM
 #   later cancel <job> [--chain]
 #
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval unless --review.
@@ -16,7 +17,8 @@
 # instead, where it waits for `/inbox`. Prints the job path.
 # Design: docs/tools/agent-queue-phase2-design.md.
 #
-# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN, AQ_KINDS.
+# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN, AQ_KINDS,
+# AQ_NOW (epoch seconds that list counts the last day back from).
 # ponytail: no approval by default (owner's choice, 2026-11-18): any agent that can run a shell can queue a
 # Claude run with edit and commit rights inside ~/dev/worktrees. --from is a label, not authentication.
 # ponytail: the tool allowlist below is fixed; widen it here, not per job. dontAsk alone is not a hard limit:
@@ -44,13 +46,15 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
-  later list
+  later list [--pile pending|inbox|running|done|failed]
+  later move <job> --at HH:MM|YYYY-MM-DDTHH:MM
   later cancel <job> [--chain]
 
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
 --kind takes a prompt and no --cwd: web-test works in the one Chrome browser the kinds file names, on localhost pages only.
 --review holds the job, prompt, --run or --kind, in inbox/ until /inbox approves it.
-list prints pending, inbox, and running as JSON lines. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
+list prints pending, inbox, running, and the jobs that landed in done or failed in the last day, as JSON lines.
+move gives a pending or inbox job a new due time (not running) and points queued dependents at its new name. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
 EOF
 }
 
@@ -74,25 +78,95 @@ cancel_one() {
 }
 
 cmd_list() {
-  [[ $# -eq 0 ]] || die "list takes no arguments"
-  local pile f name due kind repo dep waiting
-  for pile in pending inbox running; do
+  local piles="pending inbox running done failed"
+  case "$*" in
+    "") ;;
+    "--pile pending"|"--pile inbox"|"--pile running"|"--pile done"|"--pile failed") piles=$2 ;;
+    *) die "list takes only --pile pending|inbox|running|done|failed" ;;
+  esac
+  local pile f name due kind repo dep waiting blocked finished ct since=$(( ${AQ_NOW:-$(date +%s)} - 86400 ))
+  for pile in $piles; do
     for f in "$Q/$pile"/*.job; do
       [[ -e "$f" ]] || continue
       name=${f##*/}
+      finished=
+      if [[ $pile == done || $pile == failed ]]; then
+        ct=$(stat -f %c "$f") || continue   # the runner renames a job into done/ or failed/ as it ends: ctime is when
+        (( ct >= since )) || continue
+        finished=$(date -r "$ct" +%Y-%m-%dT%H:%M)
+      fi
       due=${name%%_*}
       kind=$(hdr run "$f"); [[ -n "$kind" ]] || kind=$(hdr kind "$f"); [[ -n "$kind" ]] || kind=prompt
       repo=$(hdr repo "$f")
       dep=$(hdr depends-on "$f")
       waiting=false
       [[ -n "$dep" && -e "$Q/cancelled/$dep" ]] && waiting=true
+      blocked=false
+      [[ -n "$dep" && ! -e "$Q/done/$dep" ]] && blocked=true
       jq -nc --arg name "$name" --arg pile "$pile" --arg due "$due" --arg kind "$kind" \
         --arg repo "$repo" --arg depends_on "$dep" --argjson waiting_on_cancelled "$waiting" \
-        '{name:$name,pile:$pile,due:$due,kind:$kind,waiting_on_cancelled:$waiting_on_cancelled}
+        --argjson waiting_on_dependency "$blocked" --arg from "$(hdr from "$f")" --arg budget "$(hdr budget-usd "$f")" \
+        --arg cwd "$(hdr cwd "$f")" --arg finished "$finished" \
+        '{name:$name,pile:$pile,due:$due,kind:$kind,waiting_on_cancelled:$waiting_on_cancelled,waiting_on_dependency:$waiting_on_dependency}
          + (if $repo == "" then {} else {repo:$repo} end)
-         + (if $depends_on == "" then {} else {depends_on:$depends_on} end)'
+         + (if $depends_on == "" then {} else {depends_on:$depends_on} end)
+         + (if $from == "" then {} else {from:$from} end)
+         + (if $budget == "" then {} else {budget_usd:($budget | tonumber? // $budget)} end)
+         + (if $cwd == "" then {} else {cwd:$cwd} end)
+         + (if $finished == "" then {} else {finished:$finished} end)'
     done
   done
+}
+
+# --at value -> runner stamp (local time); HH:MM already passed today means tomorrow.
+stamp_at() {
+  local s
+  if [[ -z "$1" ]]; then date +%Y-%m-%dT%H-%M
+  elif [[ "$1" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    s="$(date +%Y-%m-%d)T${1/:/-}"
+    [[ "$s" < "$(date +%Y-%m-%dT%H-%M)" ]] && s="$(date -v+1d +%Y-%m-%d)T${1/:/-}"
+    echo "$s"
+  elif [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then echo "${1/:/-}"
+  else die "--at must be HH:MM or YYYY-MM-DDTHH:MM"
+  fi
+}
+
+# Rename a pending or inbox job to a new stamp, in its own pile, then point queued dependents at the new name.
+# The runner never claims a job whose dependency is not in done/, so the dependents cannot start meanwhile.
+cmd_move() {
+  local job= at=
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --at) at=${2:-}; shift 2 ;;
+      -*) die "unknown option $1" ;;
+      *) [[ -z "$job" ]] || die "move takes one job name"; job=$1; shift ;;
+    esac
+  done
+  [[ "$job" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}_[A-Za-z0-9._-]+\.job$ ]] || die "move needs a job file name"
+  [[ -n "$at" ]] || die "move needs --at"
+  local stamp new pile= p f tmp
+  stamp=$(stamp_at "$at") || exit 2
+  new="${stamp}_${job#*_}"
+  for p in pending inbox; do [[ -e "$Q/$p/$job" ]] && pile=$p; done
+  [[ -n "$pile" ]] || die "not queued (pending or inbox): $job"
+  [[ "$new" == "$job" ]] && { echo "$Q/$pile/$job"; return 0; }
+  for p in pending inbox running done failed cancelled; do
+    [[ ! -e "$Q/$p/$new" ]] || die "$new already exists in $p/"
+  done
+  mv "$Q/$pile/$job" "$Q/$pile/$new" 2>/dev/null || die "not queued (pending or inbox): $job"
+  for p in pending inbox; do
+    for f in "$Q/$p"/*.job; do
+      [[ -e "$f" && "$(hdr depends-on "$f")" == "$job" ]] || continue
+      # Take the file out of the piles while it is rewritten, so /inbox or cancel cannot act on a half-written one.
+      tmp=$(mktemp "$Q/$p/.tmp.XXXXXX") && mv "$f" "$tmp" 2>/dev/null || { rm -f "$tmp"; continue; }
+      if awk -v o="# depends-on: $job" -v n="# depends-on: $new" '!d && $0 == o { print n; d = 1; next } { print }' "$tmp" >"$tmp.new"
+      then mv "$tmp.new" "$f"; rm -f "$tmp"
+      else rm -f "$tmp.new"; mv "$tmp" "$f"
+      fi
+    done
+  done
+  alog moved --job "$new" --detail "from $job"
+  echo "$Q/$pile/$new"
 }
 
 cmd_cancel() {
@@ -132,6 +206,7 @@ cmd_cancel() {
 
 case "${1:-}" in
   list) shift; cmd_list "$@"; exit 0 ;;
+  move) shift; cmd_move "$@"; exit 0 ;;
   cancel) shift; cmd_cancel "$@"; exit 0 ;;
 esac
 
@@ -240,13 +315,7 @@ elif [[ "$run" == push-prs ]]; then
   fi
 fi
 
-if [[ -z "$at" ]]; then stamp=$(date +%Y-%m-%dT%H-%M)
-elif [[ "$at" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-  stamp="$(date +%Y-%m-%d)T${at/:/-}"
-  [[ "$stamp" < "$(date +%Y-%m-%dT%H-%M)" ]] && stamp="$(date -v+1d +%Y-%m-%d)T${at/:/-}"   # time passed today: tomorrow
-elif [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then stamp=${at/:/-}
-else die "--at must be HH:MM or YYYY-MM-DDTHH:MM"
-fi
+stamp=$(stamp_at "$at") || exit 2
 
 if [[ -n "$run" ]]; then
   case "$run" in

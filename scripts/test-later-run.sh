@@ -93,6 +93,89 @@ check "cancel --chain moves named and still-queued descendants" '"$LATER" cancel
 check "cancel --chain skips running" '"$LATER" cancel running-now.job --chain; [ -f "$T/q/running/running-now.job" ] && [ ! -f "$T/q/cancelled/running-now.job" ]'
 check "--help names list and cancel" '"$LATER" --help | grep -q list && "$LATER" --help | grep -q cancel'
 
+# move / fuller list, in a queue of their own
+export AGENT_QUEUE_DIR=$T/m
+ML=$T/m/activity.jsonl
+ma=$("$LATER" --run merge-pr --repo o/r --pr 1 --at 2027-01-01T09:00)
+man=$(basename "$ma")
+mb=$("$LATER" --run merge-pr --repo o/r --pr 2 --depends-on "$man" --at 2027-01-01T10:00); mbn=$(basename "$mb")
+mi=$("$LATER" --run merge-pr --repo o/r --pr 3 --depends-on "$man" --review 2>/dev/null); min=$(basename "$mi")
+mo=$("$LATER" --run merge-pr --repo o/r --pr 4 --depends-on other.job); mon=$(basename "$mo")
+mp=$("$LATER" --cwd "$T/root/r/w" --depends-on "$man" "fix it
+# depends-on: $man"); mpn=$(basename "$mp")
+mq=$("$LATER" --cwd "$T/root/r/w" --depends-on other.job "fix it
+# depends-on: $man"); cp "$mq" "$T/mq-before"
+mkdir -p "$T/m/done" "$T/m/running"
+printf '#!/bin/bash\n# depends-on: %s\n' "$man" > "$T/m/done/2026-01-01T00-00_old-1.job"
+cp "$ma" "$T/before"
+out=$("$LATER" move "$man" --at 2027-02-03T04:05); rc=$?
+new=2027-02-03T04-05_${man#*_}
+check "move renames a pending job to the new stamp" '[ $rc = 0 ] && [ "$out" = "$T/m/pending/$new" ] && [ -f "$T/m/pending/$new" ] && [ ! -e "$T/m/pending/$man" ]'
+check "move keeps the job file as it was" 'cmp -s "$T/before" "$T/m/pending/$new"'
+check "move points a pending dependent at the new name" 'grep -qx "# depends-on: $new" "$mb" && ! grep -q "$man" "$mb"'
+check "move points an inbox dependent at the new name" 'grep -qx "# depends-on: $new" "$mi"'
+check "move leaves a dependent prompt's text alone" '[ "$(grep -cx "# depends-on: $man" "$mp")" = 1 ] && [ "$(grep -cx "# depends-on: $new" "$mp")" = 1 ] && [ "$(sed -n "2,7p" "$mp" | grep -c "^# depends-on: $new\$")" = 1 ]'
+check "dependents keep their own names and piles" '[ -f "$T/m/pending/$mbn" ] && [ -f "$T/m/inbox/$min" ] && [ -f "$T/m/pending/$mpn" ]'
+check "a job that depends on another is left alone" 'grep -qx "# depends-on: other.job" "$mo" && cmp -s "$mq" "$T/mq-before"'
+check "a finished dependent is left alone" 'grep -qx "# depends-on: $man" "$T/m/done/2026-01-01T00-00_old-1.job"'
+check "move leaves no temp files" '[ -z "$(ls -A "$T/m/pending" "$T/m/inbox" | grep "^\.")" ]'
+check "move logs a moved event naming both names" 'jq -s -e "map(select(.event == \"moved\" and .job == \"$new\" and (.detail | contains(\"$man\")))) | length == 1" "$ML" >/dev/null'
+out=$("$LATER" move "$min" --at 2027-03-01T08:00); rc=$?
+check "move keeps an inbox job in inbox" '[ $rc = 0 ] && [ -f "$T/m/inbox/2027-03-01T08-00_${min#*_}" ] && [ ! -e "$T/m/inbox/$min" ]'
+min=2027-03-01T08-00_${min#*_}
+out=$("$LATER" move "$mbn" --at 06:30); rc=$?
+if [[ "$(date +%H-%M)" > 06-30 ]]; then day=$(date -v+1d +%Y-%m-%d); else day=$(date +%Y-%m-%d); fi
+check "move takes HH:MM" '[ $rc = 0 ] && [[ "$(basename "$out")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T06-30_ ]]'
+check "an HH:MM already passed today means tomorrow" '[[ "$(basename "$out")" == ${day}T06-30_* ]]'
+mbn=$(basename "$out")
+out=$("$LATER" move "$new" --at 2027-02-03T04:05); rc=$?
+check "a move to the same time changes nothing" '[ $rc = 0 ] && [ "$out" = "$T/m/pending/$new" ] && [ -f "$T/m/pending/$new" ]'
+: > "$T/m/running/2027-01-01T00-00_busy-1.job"
+nlog=$(wc -l < "$ML")
+check "move of a running job is refused" 'fails move 2027-01-01T00-00_busy-1.job --at 2027-05-05T05:05 && [ -f "$T/m/running/2027-01-01T00-00_busy-1.job" ] && [ ! -e "$T/m/pending/2027-05-05T05-05_busy-1.job" ]'
+check "move of a missing job is refused" 'fails move 2027-01-01T00-00_nosuch-1.job --at 2027-05-05T05:05'
+check "move of a missing job to its own time is refused" 'fails move 2027-01-01T00-00_nosuch-1.job --at 2027-01-01T00:00'
+check "move refuses an unknown option" 'fails move "$new" --bogus --at 2027-02-03T04:05'
+check "move needs --at" 'fails move "$new"'
+check "move refuses a bad --at" 'fails move "$new" --at 25:99 && [ -f "$T/m/pending/$new" ]'
+check "move refuses a path as the job" 'fails move "../pending/$new" --at 2027-05-05T05:05 && fails move "x/$new" --at 2027-05-05T05:05'
+check "move refuses a name with no stamp" 'fails move nostamp.job --at 2027-05-05T05:05'
+check "move refuses two job names" 'fails move "$new" "$mon" --at 2027-05-05T05:05'
+: > "$T/m/done/2027-05-05T05-05_${new#*_}"
+check "move refuses a name that already exists in another pile" 'fails move "$new" --at 2027-05-05T05:05 && [ -f "$T/m/pending/$new" ] && grep -qx "# depends-on: $new" "$T/m/pending/$mbn"'
+check "a refused move logs nothing" '[ "$(wc -l < "$ML")" = "$nlog" ]'
+rm "$T/m/done/2027-05-05T05-05_${new#*_}"
+check "--help names move" '"$LATER" --help | grep -q "later move <job> --at"'
+
+lj() { "$LATER" list | jq -c --arg n "$1" 'select(.name == $n)'; }   # one job's list line
+check "list shows from, budget and cwd of a prompt job" 'lj "$mpn" | jq -e --arg w "$(cd $T/root/r/w && pwd -P)" ".from == \"unknown\" and .budget_usd == 2 and .cwd == \$w" >/dev/null'
+check "list leaves out budget and cwd a job does not have" 'lj "$new" | jq -e "has(\"budget_usd\") or has(\"cwd\") | not" >/dev/null'
+check "list waits on a dependency that has not finished" 'lj "$mbn" | jq -e ".waiting_on_dependency == true and .depends_on == \"$new\"" >/dev/null'
+check "list does not wait on a job without a dependency" 'lj "$new" | jq -e ".waiting_on_dependency == false" >/dev/null'
+printf '#!/bin/bash\n# from: codex\n# depends-on: 2026-01-01T00-00_old-1.job\n' > "$T/m/pending/2027-06-01T00-00_after-old-1.job"
+check "list does not wait on a finished dependency" 'lj 2027-06-01T00-00_after-old-1.job | jq -e ".waiting_on_dependency == false and .from == \"codex\"" >/dev/null'
+mkdir -p "$T/m/failed" "$T/m/cancelled"
+printf '#!/bin/bash\n# from: cursor\n# run: merge-pr\n' > "$T/m/failed/2026-01-02T00-00_broke-1.job"
+: > "$T/m/cancelled/2026-01-03T00-00_gone-1.job"
+touch -t 202001010000 "$T/m/done/2026-01-01T00-00_old-1.job"   # an old mtime: only the ctime says when it landed
+check "list shows a job that finished in the last day, with when" 'lj 2026-01-01T00-00_old-1.job | jq -e ".pile == \"done\" and (.finished | test(\"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$\"))" >/dev/null'
+check "the finish time is when it landed there" '[ "$(lj 2026-01-01T00-00_old-1.job | jq -r .finished)" = "$(date -r "$(stat -f %c "$T/m/done/2026-01-01T00-00_old-1.job")" +%Y-%m-%dT%H:%M)" ]'
+check "list shows a recent failed job" 'lj 2026-01-02T00-00_broke-1.job | jq -e ".pile == \"failed\" and .kind == \"merge-pr\" and .from == \"cursor\"" >/dev/null'
+check "a queued job has no finish time" 'lj "$new" | jq -e "has(\"finished\") | not" >/dev/null'
+check "list leaves out cancelled jobs" '[ -z "$(lj 2026-01-03T00-00_gone-1.job)" ]'
+check "list leaves out jobs that finished over a day ago" '[ -z "$(AQ_NOW=$(( $(date +%s) + 90000 )) "$LATER" list | jq -c "select(.pile == \"done\" or .pile == \"failed\")")" ] && [ -n "$(AQ_NOW=$(( $(date +%s) + 80000 )) "$LATER" list | jq -c "select(.pile == \"done\")")" ]'
+check "list still shows queued jobs whatever their age" '[ -n "$(AQ_NOW=$(( $(date +%s) + 90000 )) "$LATER" list | jq -c "select(.name == \"$new\")")" ]'
+check "--pile pending prints only pending" '"$LATER" list --pile pending | jq -s -e "length > 0 and all(.pile == \"pending\")" >/dev/null'
+check "--pile inbox prints only inbox" '"$LATER" list --pile inbox | jq -s -e "length == 1 and .[0].name == \"$min\"" >/dev/null'
+check "--pile done prints only recent done" '"$LATER" list --pile done | jq -s -e "length == 1 and .[0].pile == \"done\"" >/dev/null'
+check "--pile failed and running work" '"$LATER" list --pile failed | jq -s -e "length == 1" >/dev/null && "$LATER" list --pile running | jq -s -e "length == 1 and .[0].pile == \"running\"" >/dev/null'
+check "an unknown pile is refused" 'fails list --pile cancelled && fails list --pile x && fails list --pile'
+check "list refuses other arguments" 'fails list extra && fails list --pile pending extra'
+check "list is still JSON lines" '"$LATER" list | jq -e . >/dev/null'
+check "--help names --pile" '"$LATER" --help | grep -q -- "later list \[--pile"'
+export AGENT_QUEUE_DIR=$T/q
+check "a job without a dependency does not wait, even with no done/" '[ ! -d $T/q/done ] && "$LATER" list | jq -s -e "map(select(.name == \"$(basename $jobp)\")) | .[0].waiting_on_dependency == false" >/dev/null'
+
 G=/opt/homebrew/bin/git
 mkdir -p "$T/o"
 $G init -q --bare -b main "$T/o/r.git"
