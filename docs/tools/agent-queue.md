@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later queues, lists, and cancels jobs; --run covers scoped push-prs and merge-pr."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only."
 ---
 
 # Agent queue
@@ -23,7 +23,9 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`) or a registered script (`--run merge-pr` / `--run push-prs`); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list` and `later cancel [--chain]` are the operator surface; the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `config/agent-queue/kinds.json` | The job kinds `later --kind` accepts: per kind, the browser (name and `deviceId`), the hosts it may open and the Chrome tools it gets |
+| `bin/agent-queue-chrome-gate` | Hook of a kind job: refuses every tool until the job has selected the kind's browser, any other browser, and `navigate` to a host outside the kind's list |
 
 ## A job
 
@@ -81,6 +83,73 @@ A second real run (2026-12-10) used a hostile pre-commit hook: network, an outsi
 `scripts/test-later-run.sh` runs a generated job against a stub `claude` and asserts the flags and the settings JSON, and that a worktree whose `.git` file points at another repository stops the job before `claude`.
 
 Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs the network or files under home (an nvm node, `~/.npm`, a cache) fails, and the job's commit fails with it; the job log shows the hook's error.
+
+## Job kinds
+
+Added 2026-12-10. A kind is a third job shape beside the prompt job and the script job: a prompt that gets a fixed set of tools instead of a worktree.
+The kinds live in `config/agent-queue/kinds.json`; `later --kind <name> "<prompt>"` refuses a name that is not in it and lists the ones that are.
+One kind exists: `web-test`, a prompt that works in one Chrome browser, on local pages only.
+
+```bash
+later --kind web-test --at 21:15 --from cursor "Open http://localhost:3000/ and check that a note can be added, edited and deleted"
+```
+
+A kind takes a prompt only: no `--cwd`, no `--run` and none of its options. `--at`, `--from`, `--depends-on`, `--budget` and `--review` work as for a prompt job.
+The job carries a `# kind:` header and no `# repo:`, so kind jobs share the `_default` key with prompt jobs and run one at a time.
+
+### The kinds file
+
+```json
+{ "web-test": {
+    "browser": { "name": "jobs-test", "deviceId": "" },
+    "hosts": ["localhost", "127.0.0.1"],
+    "tools": ["list_connected_browsers", "select_browser", "navigate", "..."] } }
+```
+
+- `browser.deviceId` is the id of the one browser the job may use. While it is empty `later --kind web-test` refuses, so the kind is off until the browser exists.
+- `hosts` are the only hosts `navigate` may open, on any port, over http or https.
+- `tools` are Chrome tool names; the job gets these and nothing else. `javascript_tool`, the upload tools, `gif_creator`, `switch_browser` and `browser_batch` are left out on purpose.
+
+`later` copies these values into the job's command line and hook command, so it accepts plain characters only (letters, digits, `.`, `-`, `_`) and refuses the kind otherwise.
+
+### What a web-test job can do
+
+The job runs the pinned `claude` from `/var/empty` with `--chrome --restricted --strict-mcp-config --tools '' --allowedTools <the kind's Chrome tools> --permission-mode dontAsk`, a budget, and its own settings.
+It has no file tools, no shell and no other MCP server; a tool off the list is denied, not prompted.
+
+Those settings hold one hook, `bin/agent-queue-chrome-gate`, on every tool call:
+
+- Before the job has selected the kind's browser, every tool is refused except `list_connected_browsers` and `select_browser` with that `deviceId`.
+- `select_browser` with any other id, `switch_browser` and `browser_batch` (a batch can carry a `navigate`) are always refused.
+- The selection counts only once the tool has succeeded: asking for it, or a failed call, opens nothing.
+- `navigate` is refused unless the URL is http or https on a listed host; a URL with user info, a backslash or a non-numeric port is refused. `back` and `forward` pass.
+- A tool that is not a Chrome tool, an event it does not expect, or input it cannot read is refused.
+
+A job that ends without having selected its browser fails, whatever `claude` returned: `claude -p` exits 0 even when every call was refused.
+
+### Limits that are accepted
+
+- **`navigate` is the only URL check.** A link click or a redirect can still leave the listed hosts. The limit that holds is the browser itself: a Chrome profile with no logins, so a page the job should not have opened has nothing to act on. Keep that profile signed in to nothing but the Claude extension.
+- **The job can list every connected browser** (name and id), since it has to find its own.
+- **The browser pick is shared.** `select_browser` writes the chosen browser to `chromeExtension` in `~/.claude.json`, the same key interactive sessions read, so a job's pick can become the default of the next interactive session. Pick your own browser again there when that happens.
+- **Chrome must be running** with the kind's profile window open and its Claude extension signed in to the same account; otherwise the job fails with "the job never selected the jobs-test browser". Chrome tools need a `/login` session, not an API key or a `setup-token`.
+- A login page, a CAPTCHA or a JavaScript dialog stops a run. A job never types a password.
+
+### Setting up the `jobs-test` browser
+
+1. In Chrome, add a profile named `jobs-test`, install the Claude extension in it and sign in with the same Claude account. Sign in to nothing else there.
+2. With that profile's window open, ask a Claude Code session to list the connected browsers; the new `deviceId` is the one to use.
+3. Put it in `browser.deviceId` in `config/agent-queue/kinds.json` and commit.
+
+### Verified and not
+
+`scripts/test-agent-queue-chrome-gate.sh` runs the gate against hand-made hook input; `scripts/test-later-run.sh` queues kind jobs, runs one against a stub `claude` that drives the job's own hook commands, and asserts the flags, the settings and the gate's answers.
+A mutant check broke each rule once (72 mutants over `later` and the gate): all were caught, two only after a test was tightened.
+
+A real run (2026-12-10) of a job whose browser was not connected: `tabs_context_mcp` and `navigate` came back with the gate's "first call select_browser" refusal, and the job failed with exit 1.
+A rehearsal the same day went through the real queue: a job queued with `later --kind web-test`, its kinds file pointed (through the `AQ_KINDS` test override) at a browser that was already connected, was started by the launchd runner on the next tick and finished in 49 seconds. The test page's server recorded a POST (`alpha`), a PUT (`beta`) and a DELETE, all from the browser.
+
+Not verified: the same run in the `jobs-test` profile, which does not exist yet; whether a browser's `deviceId` survives a Chrome restart; and a job's pick of a second browser replacing the interactive default (the key is shared, and a probe's `select_browser` rewrote it, but with the id it already held).
 
 ## `agent-queue-push-prs`
 

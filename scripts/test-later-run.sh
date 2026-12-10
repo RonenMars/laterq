@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests `later --run`: registry, argument validation, job file, and that prompt tasks still work.
+# Tests `later --run`: registry, argument validation, job file, prompt tasks and their guard-rail, and --kind jobs.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 LATER=${LATER:-$HERE/../bin/later}
@@ -164,6 +164,90 @@ mkdir "$T/root/r/a),Bash(x" "$T/root/r/sp ace"
 check "a --cwd that would break out of a permission rule is refused" '! "$LATER" --cwd "$T/root/r/a),Bash(x" "say hi" 2>/dev/null'
 check "a --cwd with a space is refused" '! "$LATER" --cwd "$T/root/r/sp ace" "say hi" 2>/dev/null'
 check "job file holds no home path" '! grep -qF "$HOME/" $gj'
+
+# Kinds: `later --kind web-test` queues a Chrome job that gets only the kind's Chrome tools, behind the gate hook.
+export AQ_KINDS=$T/kinds.json
+kinds() { jq -n '{"web-test": ({browser: {name: "jobs-test", deviceId: "dev-1"}, hosts: ["localhost", "127.0.0.1"], tools: ["list_connected_browsers", "select_browser", "navigate"]} + '"$1"')}' > "$AQ_KINDS"; }   # $1: a jq object that replaces fields
+kinds '{}'
+"$LATER" --kind nope "open the page" 2>"$T/err"; rc=$?
+check "an unknown kind is refused" '[ $rc = 2 ] && [ -z "$(ls $T/q/pending | grep -i open-the-page)" ]'
+check "the refusal lists the kinds" 'grep -q "web-test" $T/err'
+check "a kind name that is not a plain word is refused" 'fails --kind "web-test\"]" "open the page"'
+check "a kind needs a prompt" 'fails --kind web-test'
+check "a kind takes no --cwd" 'fails --kind web-test --cwd "$W" "open the page"'
+check "a kind does not go with --run" 'fails --kind web-test --run merge-pr "open the page"'
+check "a kind takes no --run option" 'fails --kind web-test --repo o/r "open the page" && fails --kind web-test --pr 7 "open the page" && fails --kind web-test --branch b "open the page"'
+check "a kind takes no worktree" 'fails --kind web-test --only r/w "open the page" && fails --kind web-test --worktree "$W" "open the page"'
+kinds '{browser: {name: "jobs-test", deviceId: ""}}'
+"$LATER" --kind web-test "open the page" 2>"$T/err"; rc=$?
+check "a kind with no browser id yet is refused" '[ $rc = 2 ] && grep -q "deviceId" $T/err'
+kinds '{browser: {name: "jobs-test", deviceId: "dev-1 other"}}'; check "a browser id with a space is refused" 'fails --kind web-test "open the page"'
+kinds '{browser: {name: "jobs test", deviceId: "dev-1"}}'; check "a browser name with a space is refused" 'fails --kind web-test "open the page"'
+kinds '{hosts: ["localhost", "x;touch pwn"]}'; check "a host that is not a plain name is refused" 'fails --kind web-test "open the page"'
+kinds '{hosts: ["localhost\nexample.com"]}'; check "a host with a line break is refused" 'fails --kind web-test "open the page"'
+kinds '{hosts: []}'; check "a kind with no hosts is refused" 'fails --kind web-test "open the page"'
+kinds '{hosts: "localhost"}'; check "hosts that are not a list are refused" 'fails --kind web-test "open the page"'
+kinds '{tools: ["navigate", "x,Bash"]}'; check "a tool name that could add another tool is refused" 'fails --kind web-test "open the page"'
+kinds '{tools: []}'; check "a kind with no tools is refused" 'fails --kind web-test "open the page"'
+AQ_KINDS=$T/none.json; check "a missing kinds file is refused" 'fails --kind web-test "open the page"'; AQ_KINDS=$T/kinds.json
+kinds '{}'
+
+GATE_BIN=$(cd "$HERE/../bin" && pwd)
+kj=$(AQ_BIN=$GATE_BIN "$LATER" --kind web-test --from codex --budget 3 --at 21:15 'open the page $(touch '"$T"'/pwn) "now"'); rc=$?
+check "a known kind queues in pending/" '[ $rc = 0 ] && [ "$(dirname $kj)" = $T/q/pending ]'
+check "the job names its kind and producer" 'grep -qx "# kind: web-test" $kj && grep -qx "# from: codex" $kj && grep -qx "# budget-usd: 3" $kj'
+check "a kind job has no cwd, repo or run header" '! grep -q -E "^# (cwd|repo|run):" $kj'
+check "a kind job is a valid shell script" 'bash -n $kj'
+check "a kind job logs a queued event" 'jq -s -e "map(select(.event == \"queued\" and (.detail | test(\"web-test\")))) | length >= 1" $AL >/dev/null'
+kr=$("$LATER" --kind web-test --review "open the page" 2>/dev/null)
+check "--review holds a kind job in inbox/" '[ -f "$kr" ] && [ "$(dirname $kr)" = $T/q/inbox ]'
+check "list shows a kind job with its kind" '"$LATER" list | jq -s -e "map(select(.name == \"$(basename $kr)\" and .pile == \"inbox\" and .kind == \"web-test\")) | length == 1" >/dev/null'
+check "--help shows --kind" '"$LATER" --help | grep -q -- "later --kind web-test"'
+
+# A stub claude that drives the job's own hook commands while the job is alive: navigate, select $SELECT, navigate twice.
+cat > "$T/home/.local/bin/claude" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$@" > "$ARGS_OUT"
+while [ $# -gt 0 ]; do [ "$1" = --settings ] && s=$2; shift; done
+pre=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' <<<"$s"); post=$(jq -r '.hooks.PostToolUse[0].hooks[0].command' <<<"$s")
+hook() {
+  jq -nc --arg e "$2" --arg t "mcp__claude-in-chrome__$3" --argjson i "$4" '{hook_event_name: $e, tool_name: $t, tool_input: $i}' | bash -c "$1" 2>/dev/null
+  r=$?; echo "$3 $r" >> "$ARGS_OUT.hooks"; return $r
+}
+hook "$pre" PreToolUse navigate '{"url":"http://localhost:1/"}'
+if [ -n "${SELECT:-}" ]; then
+  hook "$pre" PreToolUse select_browser "{\"deviceId\":\"$SELECT\"}" && hook "$post" PostToolUse select_browser "{\"deviceId\":\"$SELECT\"}"
+fi
+hook "$pre" PreToolUse navigate '{"url":"http://127.0.0.1:8080/x"}'
+hook "$pre" PreToolUse navigate '{"url":"http://example.com/"}'
+awk '{print $2}' <<<"$pre" > "$ARGS_OUT.state"; pwd > "$ARGS_OUT.pwd"
+exit "${CLAUDE_RC:-0}"
+EOF
+krun() { rm -f "$T/args" "$T/args.hooks" "$T/args.path" "$T/args.state"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" "$@" bash "$kj" 2>"$T/err"; rc=$?; }
+krun env SELECT=dev-1
+check "a kind job that selected its browser ends well" '[ $rc = 0 ]'
+check "a kind job runs outside every repo" '[ "$(cat $T/args.pwd)" = /var/empty ]'
+check "a kind job runs the pinned claude" '[ -e $T/args ] && [ ! -e $T/args.path ]'
+check "the prompt arrives as text, not as shell" '[ "$(arg -p)" = "open the page \$(touch $T/pwn) \"now\"" ] && [ ! -e $T/pwn ]'
+check "a kind job starts Chrome, restricted, with no other MCP server" 'grep -qx -- --chrome $T/args && grep -qx -- --restricted $T/args && grep -qx -- --strict-mcp-config $T/args'
+check "a kind job gets no built-in tool" 'grep -qx -- --tools $T/args && [ -z "$(arg --tools)" ]'
+check "only the kind's Chrome tools are allowed" '[ "$(arg --allowedTools)" = "mcp__claude-in-chrome__list_connected_browsers,mcp__claude-in-chrome__select_browser,mcp__claude-in-chrome__navigate" ]'
+check "a kind job keeps dontAsk and its budget" '[ "$(arg --permission-mode)" = dontAsk ] && [ "$(arg --max-budget-usd)" = 3 ]'
+check "the job is told which browser and hosts" 'arg --append-system-prompt | grep -q "dev-1" && arg --append-system-prompt | grep -q "127.0.0.1"'
+check "the gate sees every tool call" 'jq -e ".hooks.PreToolUse[0].matcher == \"*\" and (.hooks.PreToolUse | length) == 1" <<<"$(arg --settings)" >/dev/null'
+check "the gate hears each browser selection" 'jq -e ".hooks.PostToolUse[0].matcher == \"mcp__claude-in-chrome__select_browser\"" <<<"$(arg --settings)" >/dev/null'
+check "the gate is called with the kind's browser and hosts" 'jq -r ".hooks.PreToolUse[0].hooks[0].command" <<<"$(arg --settings)" | grep -q -E "^$GATE_BIN/agent-queue-chrome-gate [^ ]+ dev-1 localhost 127\.0\.0\.1\$"'
+check "pages are refused before the selection, then open only on the kind's hosts" '[ "$(tr "\n" " " < $T/args.hooks)" = "navigate 2 select_browser 0 select_browser 0 navigate 0 navigate 2 " ]'
+check "the job removes its state directory" '[ -n "$(cat $T/args.state)" ] && [ ! -e "$(cat $T/args.state)" ]'
+krun env SELECT=other
+check "another browser is refused and nothing opens" '[ "$(tr "\n" " " < $T/args.hooks)" = "navigate 2 select_browser 2 navigate 2 navigate 2 " ]'
+check "a job that never selected its browser fails" '[ $rc != 0 ] && grep -q "jobs-test" $T/err'
+krun env SELECT=dev-1 CLAUDE_RC=7
+check "a failing claude fails the job" '[ $rc = 7 ]'
+mkdir "$T/decoy"; krun env SELECT=dev-1 state="$T/decoy" gate=evil settings=evil
+check "inherited variables do not replace the gate" 'jq -r ".hooks.PreToolUse[0].hooks[0].command" <<<"$(arg --settings)" | grep -q "^$GATE_BIN/agent-queue-chrome-gate " && [ "$(cat $T/args.state)" != "$T/decoy" ] && [ -d "$T/decoy" ]'
+rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/nojq:$T/stub:$PATH" bash "$kj" 2>/dev/null; rc=$?
+check "a kind job whose settings cannot be built stops before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
 
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

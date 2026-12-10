@@ -4,16 +4,19 @@
 #   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
+#   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later list
 #   later cancel <job> [--chain]
 #
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval unless --review.
+# --kind queues a prompt that gets a kind's tools instead of a worktree's (see KINDS below): web-test drives one
+# Chrome browser on the kind's hosts and has no file or shell tool.
 
 # Writes a .job into ~/.agent-queue/pending/ (no approval step); --review puts it, prompt or --run, in inbox/
 # instead, where it waits for `/inbox`. Prints the job path.
 # Design: docs/tools/agent-queue-phase2-design.md.
 #
-# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN.
+# Test overrides: AGENT_QUEUE_DIR (queue), AQ_ROOT (the only place --cwd/--worktree/--only may point), AQ_BIN, AQ_KINDS.
 # ponytail: no approval by default (owner's choice, 2026-11-18): any agent that can run a shell can queue a
 # Claude run with edit and commit rights inside ~/dev/worktrees. --from is a label, not authentication.
 # ponytail: the tool allowlist below is fixed; widen it here, not per job. dontAsk alone is not a hard limit:
@@ -30,6 +33,7 @@ DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cove
 MAX_BUDGET=5
 RUNS='merge-pr push-prs'   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$HOME/dotfiles/bin}"
+KINDS="${AQ_KINDS:-$HOME/dotfiles/config/agent-queue/kinds.json}"   # kind registry for --kind: browser, hosts, tools
 
 die() { echo "later: $*" >&2; exit 2; }
 usage() {
@@ -39,11 +43,13 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
+  later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later list
   later cancel <job> [--chain]
 
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
---review holds the job, prompt or --run, in inbox/ until /inbox approves it.
+--kind takes a prompt and no --cwd: web-test works in the jobs-test Chrome browser, on localhost pages only.
+--review holds the job, prompt, --run or --kind, in inbox/ until /inbox approves it.
 list prints pending, inbox, and running as JSON lines. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
 EOF
 }
@@ -75,7 +81,7 @@ cmd_list() {
       [[ -e "$f" ]] || continue
       name=${f##*/}
       due=${name%%_*}
-      kind=$(hdr run "$f"); [[ -n "$kind" ]] || kind=prompt
+      kind=$(hdr run "$f"); [[ -n "$kind" ]] || kind=$(hdr kind "$f"); [[ -n "$kind" ]] || kind=prompt
       repo=$(hdr repo "$f")
       dep=$(hdr depends-on "$f")
       waiting=false
@@ -136,7 +142,7 @@ github_repo_of() {
   echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
 }
 
-at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=
+at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=; kind=
 onlys=(); wts=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -148,6 +154,7 @@ while [[ $# -gt 0 ]]; do
     --budget) budget=${2:-}; shift 2 ;;
     --review) dest=inbox; shift ;;
     --run) run=${2:-}; shift 2 ;;
+    --kind) kind=${2:-}; shift 2 ;;
     --repo) repo=${2:-}; shift 2 ;;
     --pr) pr=${2:-}; shift 2 ;;
     --branch) branch=${2:-}; shift 2 ;;
@@ -160,7 +167,19 @@ while [[ $# -gt 0 ]]; do
 done
 prompt="$*"
 
-if [[ -n "$run" ]]; then
+if [[ -n "$kind" ]]; then
+  [[ -z "$run$cwd$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "--kind takes a prompt only: no --cwd, no --run and none of its options"
+  [[ -n "$prompt" ]] || die "missing prompt"
+  k=$(jq -ec --arg k "$kind" '.[$k] | objects' "$KINDS" 2>/dev/null) ||
+    die "--kind must be one of: $(jq -r 'keys | join(" ")' "$KINDS" 2>/dev/null)"
+  # These values go into the job's command line and its hook command, so plain characters only. bash checks the
+  # joined text: its ^ and $ span the whole string, jq's stop at a line break.
+  kdev=$(jq -er '.browser.deviceId | strings' <<<"$k") && [[ "$kdev" =~ ^[A-Za-z0-9-]+$ ]] ||
+    die "kind $kind has no browser deviceId in $KINDS yet (docs/tools/agent-queue.md, Job kinds)"
+  kname=$(jq -er '.browser.name | strings' <<<"$k") && [[ "$kname" =~ ^[A-Za-z0-9._-]+$ ]] || die "kind $kind: browser name must be a plain word"
+  khosts=$(jq -er '.hosts | join(",")' <<<"$k" 2>/dev/null) && [[ "$khosts" =~ ^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$ ]] || die "kind $kind: hosts must be a list of plain host names"
+  ktools=$(jq -er '.tools | join(",")' <<<"$k" 2>/dev/null) && [[ "$ktools" =~ ^[a-z_]+(,[a-z_]+)*$ ]] || die "kind $kind: tools must be a list of Chrome tool names"
+elif [[ -n "$run" ]]; then
   [[ " $RUNS " == *" $run "* ]] || die "--run must be one of: $RUNS"
   [[ -z "$prompt" && -z "$cwd" ]] || die "--run takes no prompt and no --cwd"
   case "$run" in
@@ -188,7 +207,8 @@ fi
 awk -v b="$budget" -v m="$MAX_BUDGET" 'BEGIN { exit !(b > 0 && b <= m) }' || die "--budget must be above 0 and at most $MAX_BUDGET"
 
 root=$(cd "$ROOT" 2>/dev/null && pwd -P) || die "$ROOT does not exist"
-if [[ -z "$run" ]]; then
+if [[ -n "$kind" ]]; then :
+elif [[ -z "$run" ]]; then
   dir=$(cd "$cwd" 2>/dev/null && pwd -P) || die "--cwd $cwd is not a directory"
   [[ "$dir" == "$root"/* && "$dir" != *$'\n'* ]] || die "--cwd must be inside $root"
   # the path goes into the job's Read() and Edit() rules, so no character that could end a rule and start another
@@ -281,6 +301,42 @@ fi
 # A heredoc delimiter the prompt cannot contain ends the prompt text exactly.
 tag="PROMPT_$RANDOM$RANDOM"
 tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
+
+if [[ -n "$kind" ]]; then
+  pre=mcp__claude-in-chrome__
+  {
+    echo '#!/bin/bash'
+    echo "# from: $from"
+    echo "# kind: $kind"
+    echo "# queued: $(date +%Y-%m-%dT%H:%M)"
+    echo "# budget-usd: $budget"
+    [[ -n "$dep" ]] && echo "# depends-on: $dep"
+    # A kind job has no worktree and no file or shell tool: only the kind's Chrome tools, and every call passes
+    # the gate hook, which keeps the job in the kind's browser and on its hosts. The state dir is this job's own.
+    echo 'cd /var/empty || exit 1'
+    echo "state=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$state\"' EXIT"
+    echo "gate=\"\$(printf '%q %q' $(printf '%q' "$BIN/agent-queue-chrome-gate") \"\$state\") $kdev ${khosts//,/ }\""
+    cat <<'EOF'
+settings=$(jq -nc --arg c "$gate" '{hooks: {
+  PreToolUse: [{matcher: "*", hooks: [{type: "command", command: $c}]}],
+  PostToolUse: [{matcher: "mcp__claude-in-chrome__select_browser", hooks: [{type: "command", command: $c}]}]}}') || exit 1
+EOF
+    echo "\"\$HOME/.local/bin/claude\" -p \"\$(cat <<'$tag'"   # the pinned copy, as in a prompt job
+    printf '%s\n' "$prompt"
+    echo "$tag"
+    echo ")\" --chrome --restricted --strict-mcp-config --tools '' --allowedTools '$pre${ktools//,/,$pre}' --permission-mode dontAsk --settings \"\$settings\" --append-system-prompt 'Before any other browser tool, call select_browser with deviceId $kdev (the $kname browser). Open only http or https pages on these hosts: ${khosts//,/ }.' --max-budget-usd $budget </dev/null"
+    echo 'rc=$?'
+    # claude exits 0 even when every tool call was refused, so a job that never got its browser must not look done
+    echo "[[ -e \"\$state/selected\" ]] || { echo \"later: the job never selected the $kname browser\" >&2; exit 1; }"
+    echo 'exit $rc'
+  } >"$tmp"
+  mv "$tmp" "$Q/$dest/$name"
+  "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --from "$from" --detail "$kind task, $dest" || true
+  echo "$Q/$dest/$name"
+  [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2
+  exit 0
+fi
+
 {
   echo '#!/bin/bash'
   echo "# from: $from"

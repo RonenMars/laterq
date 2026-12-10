@@ -1,0 +1,50 @@
+#!/bin/bash
+# agent-queue-chrome-gate — hook of a Chrome-kind job (later --kind): one browser, a fixed list of hosts.
+#
+#   agent-queue-chrome-gate <state-dir> <deviceId> <host>...      (the hook's JSON input on stdin)
+#
+# PreToolUse: exit 2 (refuse) for every tool until this job has selected <deviceId>, for any other browser,
+# for switch_browser and browser_batch, and for navigate to a host outside the list.
+# PostToolUse of select_browser <deviceId> records the selection in <state-dir>, which the job made for itself.
+# Anything it cannot read or does not expect is refused.
+# ponytail: navigate is the only URL check. A link click or a redirect can still leave the hosts; the limit
+# that holds is the browser itself, a Chrome profile with no logins. Check the page URL per action if that
+# ever stops being enough.
+set -uo pipefail
+no() { echo "chrome-gate: $*" >&2; exit 2; }
+[[ $# -ge 3 && -d $1 ]] || no "usage: agent-queue-chrome-gate <state-dir> <deviceId> <host>..."
+state=$1 dev=$2; shift 2
+P=mcp__claude-in-chrome__
+in=$(cat)
+f() { jq -er "$1 | strings" <<<"$in"; }
+event=$(f .hook_event_name); tool=$(f .tool_name)   # unreadable input leaves both empty, which the case refuses
+
+case "$event" in
+  PreToolUse) ;;
+  PostToolUseFailure) exit 0 ;;
+  PostToolUse)
+    [[ $tool == "${P}select_browser" && $(f .tool_input.deviceId) == "$dev" ]] || exit 0
+    : >"$state/selected" || no "cannot record the selection"
+    exit 0 ;;
+  *) no "unexpected hook event $event" ;;
+esac
+
+[[ $tool == "$P"* ]] || no "only Chrome tools run in this job"
+case "${tool#"$P"}" in
+  list_connected_browsers) exit 0 ;;
+  select_browser)
+    [[ $(f .tool_input.deviceId) == "$dev" ]] && exit 0
+    no "this job may only select_browser with deviceId $dev" ;;
+  switch_browser | browser_batch) no "${tool#"$P"} is not allowed in this job" ;;   # a batch can carry a navigate
+esac
+[[ -e $state/selected ]] || no "first call select_browser with deviceId $dev"
+[[ $tool == "${P}navigate" ]] || exit 0
+
+url=$(f .tool_input.url)
+[[ $url == back || $url == forward ]] && exit 0
+# No userinfo, no backslash, a numeric port only: the host must be the whole authority.
+re='^https?://([A-Za-z0-9.-]+)(:[0-9]+)?([/?#].*)?$'
+if [[ $url =~ $re ]]; then
+  for h in "$@"; do [[ ${BASH_REMATCH[1]} == "$h" ]] && exit 0; done
+fi
+no "navigate only to http:// or https:// on: $*"

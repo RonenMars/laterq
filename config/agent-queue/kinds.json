@@ -1,0 +1,21 @@
+{
+  "web-test": {
+    "browser": { "name": "jobs-test", "deviceId": "" },
+    "hosts": ["localhost", "127.0.0.1"],
+    "tools": [
+      "list_connected_browsers",
+      "select_browser",
+      "tabs_context_mcp",
+      "tabs_create_mcp",
+      "tabs_close_mcp",
+      "navigate",
+      "computer",
+      "find",
+      "form_input",
+      "read_page",
+      "get_page_text",
+      "read_console_messages",
+      "read_network_requests"
+    ]
+  }
+}
