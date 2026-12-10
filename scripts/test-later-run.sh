@@ -57,7 +57,7 @@ check "bad --depends-on is refused" 'fails --run merge-pr --repo o/r --pr 7 --de
 check "bad --at is refused" 'fails --run merge-pr --repo o/r --pr 7 --at 25:99'
 
 pj=$("$LATER" --cwd "$T/root/r/w" --from codex "say hi"); rc=$?
-check "prompt tasks still queue" '[ $rc = 0 ] && grep -q "claude -p" $pj && ! grep -q "# repo:" $pj'
+check "prompt tasks still queue" '[ $rc = 0 ] && grep -q "/claude\" -p" $pj && ! grep -q "# repo:" $pj'
 check "prompt tasks still need --cwd" 'fails "say hi"'
 
 AL=$T/q/activity.jsonl
@@ -103,20 +103,22 @@ jobr=$("$LATER" --run push-prs --only r/real --from cursor)
 check "push-prs writes the origin as the runner key" 'grep -qx "# repo: o/r" $jobr'
 
 # Guard-rail: run a generated prompt job against a stub claude and inspect what it would launch.
-mkdir -p "$T/stub"
-printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "$ARGS_OUT"\n' > "$T/stub/claude"; chmod +x "$T/stub/claude"
+mkdir -p "$T/home/.local/bin" "$T/stub"
+printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "$ARGS_OUT"\n' > "$T/home/.local/bin/claude"; chmod +x "$T/home/.local/bin/claude"
+printf '#!/bin/bash\ntouch "$ARGS_OUT.path"\n' > "$T/stub/claude"; chmod +x "$T/stub/claude"   # a claude on PATH must not be the one that runs
 W=$(cd "$T/root/r/real" && pwd -P); GD=$(cd "$T/seed/.git" && pwd -P)
 echo "# rules" > "$W/CLAUDE.md"
 gj=$("$LATER" --cwd "$W" --from codex --budget 3 "say hi")
 arg() { grep -x -A1 -- "$1" "$T/args" | tail -1; }   # the value that follows a flag
-ARGS_OUT=$T/args PATH="$T/stub:$PATH" SSH_AUTH_SOCK=/tmp/agent.sock bash "$gj"; rc=$?
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" SSH_AUTH_SOCK=/tmp/agent.sock bash "$gj"; rc=$?
 S=$(arg --settings)
 check "guarded job runs and is valid shell" '[ $rc = 0 ] && bash -n $gj'
+check "job runs the pinned claude, not the one on PATH" '[ -e $T/args ] && [ ! -e $T/args.path ]'
 check "prompt reaches claude intact" '[ "$(arg -p)" = "say hi" ]'
 check "run ignores user and project settings" 'grep -qx -- --restricted $T/args'
 check "run loads no MCP servers" 'grep -qx -- --strict-mcp-config $T/args'
 check "run keeps the shell tool so the git allowlist applies" '[ "$(arg --tools)" = "Read,Grep,Glob,Edit,Write,Bash" ]'
-check "allowlist is unchanged" '[ "$(arg --allowedTools)" = "Read,Grep,Glob,Edit,Write,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)" ]'
+check "file tools are allowed only under the worktree" '[ "$(arg --allowedTools)" = "Read(/$W/**),Edit(/$W/**),Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)" ]'
 check "git-dir edits stay denied" '[ "$(arg --disallowedTools)" = "Edit(.git/**),Edit(**/.git/**)" ]'
 check "dontAsk and the budget are still passed" '[ "$(arg --permission-mode)" = dontAsk ] && [ "$(arg --max-budget-usd)" = 3 ]'
 check "sandbox is on" 'jq -e ".sandbox.enabled == true" <<<"$S" >/dev/null'
@@ -131,15 +133,36 @@ check "no co-author trailer" 'jq -e ".includeCoAuthoredBy == false" <<<"$S" >/de
 check "commit guards run as hooks" 'jq -e "[.hooks.PreToolUse[] | select(.matcher == \"Bash\") | .hooks[].command] == [\"~/.claude/bin/node ~/.claude/scripts/block-coauthor.js\", \"~/.claude/bin/node ~/.claude/scripts/block-invalid-commit.js\"]" <<<"$S" >/dev/null'
 check "worktree CLAUDE.md is appended" '[ "$(arg --append-system-prompt-file)" = CLAUDE.md ]'
 rm "$W/CLAUDE.md"
-ARGS_OUT=$T/args PATH="$T/stub:$PATH" bash -c 'unset SSH_AUTH_SOCK; bash "$1"' _ "$gj"
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash -c 'unset SSH_AUTH_SOCK; bash "$1"' _ "$gj"
 check "no CLAUDE.md, no append flag" '! grep -q -- --append-system-prompt-file $T/args && grep -qx -- --restricted $T/args'
 check "no agent socket, no socket allowance" 'jq -e ".sandbox.network.allowUnixSockets == []" <<<"$(arg --settings)" >/dev/null'
+ln -s /etc/hosts "$W/CLAUDE.md"
+ARGS_OUT=$T/args HOME="$T/home" md=--evil PATH="$T/stub:$PATH" bash "$gj"
+check "a symlinked CLAUDE.md is not appended" '! grep -q -- --append-system-prompt-file $T/args && grep -qx -- --restricted $T/args'
+check "an inherited md variable adds no flag" '! grep -qx -- --evil $T/args'
+rm "$W/CLAUDE.md"
 $G init -q "$T/root/r/plain"; P=$(cd "$T/root/r/plain" && pwd -P)
-ARGS_OUT=$T/args PATH="$T/stub:$PATH" bash "$("$LATER" --cwd "$P" "say hi")"
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash "$("$LATER" --cwd "$P" "say hi")"
 check "a plain clone's git dir is given as an absolute path" 'jq -e --arg g "$P/.git" ".sandbox.filesystem.allowRead[1] == \$g" <<<"$(arg --settings)" >/dev/null'
 mkdir -p "$T/nojq"; printf '#!/bin/bash\nexit 1\n' > "$T/nojq/jq"; chmod +x "$T/nojq/jq"; rm -f "$T/args"
-ARGS_OUT=$T/args PATH="$T/nojq:$T/stub:$PATH" bash "$gj"; rc=$?
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/nojq:$T/stub:$PATH" bash "$gj"; rc=$?
 check "settings that cannot be built stop the job before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
+# A repo hook can rewrite a worktree's .git file; the job must not hand another repo's git dir to the sandbox.
+$G init -q "$T/victim"; V=$(cd "$T/victim" && pwd -P)
+$G -C "$T/seed" worktree add -q "$T/root/r/tamper" -b tamper; TW=$(cd "$T/root/r/tamper" && pwd -P)
+tj=$("$LATER" --cwd "$TW" "say hi"); rm -f "$T/args"
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash "$tj"; rc=$?
+check "an untampered second worktree still runs" '[ $rc = 0 ] && [ -e $T/args ]'
+echo "gitdir: $V/.git" > "$TW/.git"; rm -f "$T/args"
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash "$tj" 2>/dev/null; rc=$?
+check "a .git file pointed at another repo stops the job" '[ $rc != 0 ] && [ ! -e $T/args ]'
+mkdir "$TW/fake"; echo "ref: refs/heads/main" > "$TW/fake/HEAD"; echo "$V/.git" > "$TW/fake/commondir"
+echo "gitdir: $TW/fake" > "$TW/.git"; rm -f "$T/args"
+ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash "$tj" 2>/dev/null; rc=$?
+check "a fake git dir sharing another repo's objects stops the job" '[ $rc != 0 ] && [ ! -e $T/args ]'
+mkdir "$T/root/r/a),Bash(x" "$T/root/r/sp ace"
+check "a --cwd that would break out of a permission rule is refused" '! "$LATER" --cwd "$T/root/r/a),Bash(x" "say hi" 2>/dev/null'
+check "a --cwd with a space is refused" '! "$LATER" --cwd "$T/root/r/sp ace" "say hi" 2>/dev/null'
 check "job file holds no home path" '! grep -qF "$HOME/" $gj'
 
 echo "later --run: $PASS passed, $FAIL failed"

@@ -61,12 +61,24 @@ A prompt job now builds its own settings when it runs and launches with:
 | `sandbox.network.allowUnixSockets: [$SSH_AUTH_SOCK]` | Network off except the ssh-agent socket, which a signed commit needs. The path changes per agent start, which is why the settings are built at run time and not by `later` |
 | `sandbox.filesystem.denyRead: ["~/"]` with `allowRead` | The shell cannot read home except the worktree, its git directory, `~/.gitconfig`, `~/.gitconfig-local`, `~/.gitignore_global` and `~/dotfiles/git` (the links' targets). Writes need no entry: the sandbox allows the worktree and its shared git directory, minus `hooks/` and `config` |
 | `includeCoAuthoredBy: false`, hooks `block-coauthor.js` and `block-invalid-commit.js` | The commit rules that user settings carried and `--restricted` drops. No other user hook runs in a job |
-| `--append-system-prompt-file CLAUDE.md` | Only when the worktree root has one: `--restricted` loads no `CLAUDE.md`. The global one stays out |
+| `--append-system-prompt-file CLAUDE.md` | Only when the worktree root has one and it is a regular file: `--restricted` loads no `CLAUDE.md`. The global one stays out. A symlink is skipped, because `claude` reads this file outside the sandbox and a link could pull any file into the system prompt |
+| `--allowedTools "Read(/$PWD/**),Edit(/$PWD/**),Grep,Glob,Bash(git …)"` | The file tools are allowed only under the worktree, by rule, so the limit does not rest on `--restricted` alone. `later` refuses a `--cwd` path holding anything but letters, digits and `._/@+-`, so a directory name cannot close the rule and add another |
+| `"$HOME/.local/bin/claude"` | The pinned copy (`docs/tools/claude-pin.md`), by path. The runner's `PATH` puts Homebrew's `claude` first, and that one loses its macOS privacy grants on every upgrade. No fallback: without the pin the job fails with `No such file or directory` in its log |
 
 Edits to `.git/`, `.husky/` and `.claude/` are denied as protected paths under `dontAsk`. If `jq` or the settings build fails the job exits before `claude` starts.
 
+Before the settings are built, the job checks that the git directory it is about to open to the sandbox lists this worktree back (`git -C <git dir> worktree list --porcelain` must hold `worktree $PWD`), and exits if not.
+The read scope comes from `git rev-parse --git-common-dir`, and a repo hook from an earlier job could point the worktree's `.git` file at another repository to have a later job read it.
+
+Follow-up of 2026-12-10, after a security review of the first version: the scoped `Read`/`Edit` rules, the `--cwd` character check, the symlink refusal, the git-directory check and the pinned `claude` path.
+
+**Known and accepted: the ssh-agent socket.** A repo's pre-commit hook runs inside the sandbox and can reach the agent socket, because a signed commit needs it.
+With the network off the hook cannot use the key to log in anywhere, but it can ask the agent to sign data of its own or to remove the loaded keys.
+Running hooks is the point (bypassing them is not an option), so queue a prompt job only in a repo whose hooks you trust, as you would before committing there by hand.
+
 Verified by a real run of a `later`-generated job in a scratch worktree (2026-12-09): the Read and Write tools were refused outside the worktree, `python3` was denied, edits to `.husky/pre-commit` and `.claude/settings.json` were denied, `git diff --output=<outside path>` failed with `Operation not permitted`, a badly titled commit was blocked by the hook, and a signed commit succeeded (`Good "git" signature`) while the repo's pre-commit hook found the network, an outside read, an outside write and `.git/hooks` all blocked.
-`scripts/test-later-run.sh` runs a generated job against a stub `claude` and asserts the flags and the settings JSON.
+A second real run (2026-12-10) used a hostile pre-commit hook: network, an outside read, the same read through a hard link and through a symlink, and an outside write were all blocked; a post-commit hook could not rewrite the worktree's `.git` file; the agent socket was reachable, as above.
+`scripts/test-later-run.sh` runs a generated job against a stub `claude` and asserts the flags and the settings JSON, and that a worktree whose `.git` file points at another repository stops the job before `claude`.
 
 Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs the network or files under home (an nvm node, `~/.npm`, a cache) fails, and the job's commit fails with it; the job log shows the hook's error.
 
