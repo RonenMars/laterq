@@ -48,7 +48,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later cancel <job> [--chain]
 
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
---kind takes a prompt and no --cwd: web-test works in the jobs-test Chrome browser, on localhost pages only.
+--kind takes a prompt and no --cwd: web-test works in the one Chrome browser the kinds file names, on localhost pages only.
 --review holds the job, prompt, --run or --kind, in inbox/ until /inbox approves it.
 list prints pending, inbox, and running as JSON lines. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
 EOF

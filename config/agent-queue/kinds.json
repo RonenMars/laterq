@@ -1,6 +1,6 @@
 {
   "web-test": {
-    "browser": { "name": "jobs-test", "deviceId": "" },
+    "browser": { "name": "Jobs", "deviceId": "00000000-0000-0000-0000-000000000000" },
     "hosts": ["localhost", "127.0.0.1"],
     "tools": [
       "list_connected_browsers",

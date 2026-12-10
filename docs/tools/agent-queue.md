@@ -101,12 +101,12 @@ The job carries a `# kind:` header and no `# repo:`, so kind jobs share the `_de
 
 ```json
 { "web-test": {
-    "browser": { "name": "jobs-test", "deviceId": "" },
+    "browser": { "name": "Jobs", "deviceId": "00000000-..." },
     "hosts": ["localhost", "127.0.0.1"],
     "tools": ["list_connected_browsers", "select_browser", "navigate", "..."] } }
 ```
 
-- `browser.deviceId` is the id of the one browser the job may use. While it is empty `later --kind web-test` refuses, so the kind is off until the browser exists.
+- `browser.deviceId` is the id of the one browser the job may use, and `browser.name` is what the job and its error messages call it. While the id is empty `later --kind web-test` refuses, so emptying it turns the kind off.
 - `hosts` are the only hosts `navigate` may open, on any port, over http or https.
 - `tools` are Chrome tool names; the job gets these and nothing else. `javascript_tool`, the upload tools, `gif_creator`, `switch_browser` and `browser_batch` are left out on purpose.
 
@@ -129,17 +129,17 @@ A job that ends without having selected its browser fails, whatever `claude` ret
 
 ### Limits that are accepted
 
-- **`navigate` is the only URL check.** A link click or a redirect can still leave the listed hosts. The limit that holds is the browser itself: a Chrome profile with no logins, so a page the job should not have opened has nothing to act on. Keep that profile signed in to nothing but the Claude extension.
+- **`navigate` is the only URL check.** A link click or a redirect can still leave the listed hosts, and nothing else stops the job there. The design called for a Chrome profile with no logins (`jobs-test`), so that a page the job should not have opened has nothing to act on. On 2026-12-10 the user chose the existing `Jobs` profile instead, which holds logins: a `web-test` job that follows a link off localhost lands in a browser where those sites are signed in. Queue only prompts about your own local pages, hold anything else with `--review`, and move to a no-login profile (below) to get the limit back.
 - **The job can list every connected browser** (name and id), since it has to find its own.
-- **The browser pick is shared.** `select_browser` writes the chosen browser to `chromeExtension` in `~/.claude.json`, the same key interactive sessions read, so a job's pick can become the default of the next interactive session. Pick your own browser again there when that happens.
-- **Chrome must be running** with the kind's profile window open and its Claude extension signed in to the same account; otherwise the job fails with "the job never selected the jobs-test browser". Chrome tools need a `/login` session, not an API key or a `setup-token`.
+- **The browser pick is shared.** `select_browser` writes the chosen browser to `chromeExtension` in `~/.claude.json`, the same key interactive sessions read. Seen on 2026-12-10: after a `web-test` job the key held the job's browser, so the next interactive session that uses Chrome drives the `Jobs` profile until it selects its own browser again (`select_browser`, or "use my main browser"). No flag or setting gives a headless run its own pick.
+- **Chrome must be running** with the kind's profile window open and its Claude extension signed in to the same account; otherwise the job fails with "the job never selected the Jobs browser". Chrome tools need a `/login` session, not an API key or a `setup-token`.
 - A login page, a CAPTCHA or a JavaScript dialog stops a run. A job never types a password.
 
-### Setting up the `jobs-test` browser
+### Changing the browser
 
-1. In Chrome, add a profile named `jobs-test`, install the Claude extension in it and sign in with the same Claude account. Sign in to nothing else there.
-2. With that profile's window open, ask a Claude Code session to list the connected browsers; the new `deviceId` is the one to use.
-3. Put it in `browser.deviceId` in `config/agent-queue/kinds.json` and commit.
+1. Open a window of the Chrome profile to use; it needs the Claude extension, signed in with the same Claude account. For the no-login limit, add a new profile (`jobs-test`) and sign in to nothing else there.
+2. Ask a Claude Code session to list the connected browsers; the id that appears when the window opens is the one. The same id sits in that profile's `Local Extension Settings` folder, which tells two browsers apart.
+3. Put it in `browser.deviceId`, and the profile's name in `browser.name`, in `config/agent-queue/kinds.json` and commit.
 
 ### Verified and not
 
@@ -149,7 +149,9 @@ A mutant check broke each rule once (72 mutants over `later` and the gate): all 
 A real run (2026-12-10) of a job whose browser was not connected: `tabs_context_mcp` and `navigate` came back with the gate's "first call select_browser" refusal, and the job failed with exit 1.
 A rehearsal the same day went through the real queue: a job queued with `later --kind web-test`, its kinds file pointed (through the `AQ_KINDS` test override) at a browser that was already connected, was started by the launchd runner on the next tick and finished in 49 seconds. The test page's server recorded a POST (`alpha`), a PUT (`beta`) and a DELETE, all from the browser.
 
-Not verified: the same run in the `jobs-test` profile, which does not exist yet; whether a browser's `deviceId` survives a Chrome restart; and a job's pick of a second browser replacing the interactive default (the key is shared, and a probe's `select_browser` rewrote it, but with the id it already held).
+The real run, also 2026-12-10, used the tracked kinds file and the `Jobs` profile: queued at 11:34:56, started by the launchd runner on the next tick, done by 11:35:53, with the same POST, PUT and DELETE in the server's log, and the tab it opened closed again.
+
+Not verified: whether a browser's `deviceId` survives a Chrome restart or an extension update; a job that starts while the profile's window is closed (expected: it fails with the "never selected" message); and a real job trying another browser or another host, which the model declined to attempt, so those refusals rest on the tests.
 
 ## `agent-queue-push-prs`
 
