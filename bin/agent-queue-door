@@ -20,13 +20,14 @@ case "${1:-}" in
   up)
     team=$(jq -er '.access.team_domain | strings' "$POLICY") && aud=$(jq -er '.access.aud | strings' "$POLICY") ||
       { echo "agent-queue-door: policy.json has no access.team_domain and access.aud" >&2; exit 2; }
+    allow=$(jq -r '[.tokens[] | objects | (.access_client_id, .access_email) | strings] | join(",")' "$POLICY")
     mkdir -p "$Q/door/requests" "$Q/door/responses"
     docker rm -f "$NAME" >/dev/null 2>&1 || true
     docker run -d --name "$NAME" --restart unless-stopped \
       --read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m --pids-limit 64 \
       -p "127.0.0.1:$PORT:8790" \
       -v "$SCRIPT:/door/agent-queue-door.mjs:ro" -v "$Q/door:/queue" \
-      -e AQ_DOOR_HOST=0.0.0.0 -e AQ_TEAM_DOMAIN="$team" -e AQ_AUD="$aud" \
+      -e AQ_DOOR_HOST=0.0.0.0 -e AQ_TEAM_DOMAIN="$team" -e AQ_AUD="$aud" -e AQ_ALLOW="$allow" \
       "$IMAGE" /door/agent-queue-door.mjs serve
     ;;
   down) docker rm -f "$NAME" ;;

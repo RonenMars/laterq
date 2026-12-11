@@ -145,7 +145,8 @@ check "a refused request leaves an activity line without the prompt" 'jq -s -e "
 
 # --- the door ---
 PORT=$((20000 + RANDOM % 20000))
-start_door() { AQ_DOOR_DIR=$D AQ_TEAM_DOMAIN=$TEAM AQ_AUD=$1 AQ_DOOR_PORT=$2 AQ_DOOR_WAIT_MS=${3:-3000} node "$DOOR" serve >"$T/door-$2.log" 2>&1 &
+ALLOW=cid-remote.access,cid-other.access,me@example.com   # what bin/agent-queue-door passes from the policy
+start_door() { AQ_DOOR_DIR=$D AQ_TEAM_DOMAIN=$TEAM AQ_AUD=$1 AQ_ALLOW=${4-$ALLOW} AQ_DOOR_PORT=$2 AQ_DOOR_WAIT_MS=${3:-3000} node "$DOOR" serve >"$T/door-$2.log" 2>&1 &
   pids+=($!); for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$2/" && return 0; sleep 0.1; done; return 1; }
 start_door "$AUD" "$PORT" || echo "door did not start: $(cat "$T/door-$PORT.log")"
 U=http://127.0.0.1:$PORT/mcp
@@ -159,6 +160,9 @@ r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' ""); check "a request w
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(KEY=bad jwt)"); check "a request with a forged token gets 401" '[ "${r%% *}" = 401 ]'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"sub":"me@example.com"}')"); check "a token with neither a service token nor an email gets 401 at the door" '[ "${r%% *}" = 401 ]'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"sub":"u-1","email":"me@example.com"}')"); check "a person's token (Access sign-in) passes the door" '[ "${r%% *}" = 200 ]'
+r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"common_name":"cid-stranger.access"}')"); check "a valid service token the policy does not name gets 403 at the door" '[ "${r%% *}" = 403 ]'
+r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"sub":"u-2","email":"stranger@example.com"}')"); check "a valid sign-in the policy does not name gets 403 at the door" '[ "${r%% *}" = 403 ]'
+r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"common_name":"cid-remote"}')"); check "a name that is only part of an allowed one gets 403" '[ "${r%% *}" = 403 ]'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}')
 check "initialize answers with the client's version and a tools capability" '[ "${r%% *}" = 200 ] && jq -e ".result.protocolVersion == \"2025-06-18\" and (.result.capabilities.tools | type == \"object\") and .result.serverInfo.name == \"later\"" <<<"${r#* }" >/dev/null'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{}}}')
@@ -201,6 +205,10 @@ start_door "" "$P2" >/dev/null
 r=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$P2/mcp" -H "Cf-Access-Jwt-Assertion: $GOOD" --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
 r2=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$P2/mcp" -H "Cf-Access-Jwt-Assertion: $(jwt '{"common_name":"cid-remote.access","aud":[""]}')" --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
 check "a door started without an audience refuses everything" '[ "$r" = 401 ] && [ "$r2" = 401 ]'
+P3=$((PORT + 2))
+start_door "$AUD" "$P3" 3000 "" >/dev/null
+r=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$P3/mcp" -H "Cf-Access-Jwt-Assertion: $GOOD" --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+check "a door started without an allow list refuses everyone" '[ "$r" = 403 ]'
 
 echo "door: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

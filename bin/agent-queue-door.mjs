@@ -11,7 +11,8 @@
 // Design: docs/tools/agent-queue.md, "MCP door".
 //
 // Env: AQ_TEAM_DOMAIN (https://<team>.cloudflareaccess.com), AQ_AUD (the Access application's AUD tag); without both
-// every request is refused. AQ_DOOR_DIR (default /queue, the container's one mount). Test overrides: AQ_JWKS_FILE
+// every request is refused. AQ_ALLOW: the comma-separated Client IDs and emails the policy names (bin/agent-queue-door
+// passes them); a verified caller not on it gets 403, and an empty list refuses everyone. AQ_DOOR_DIR (default /queue, the container's one mount). Test overrides: AQ_JWKS_FILE
 // (signing keys from a file instead of the team domain), AQ_DOOR_WAIT_MS (how long to wait for intake).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -19,6 +20,7 @@ import http from 'node:http';
 
 const TEAM = process.env.AQ_TEAM_DOMAIN || '';
 const AUD = process.env.AQ_AUD || '';
+const ALLOW = (process.env.AQ_ALLOW || '').split(',');
 const DIR = process.env.AQ_DOOR_DIR || '/queue';
 const WAIT_MS = Number(process.env.AQ_DOOR_WAIT_MS || 20000);
 const MAX_BODY = 256 * 1024;
@@ -158,7 +160,10 @@ function serve() {
     if (req.url !== '/mcp') return send(res, 404, { error: 'not found' });
     if (req.method !== 'POST') return send(res, 405, { error: 'POST only' });
     const jwt = req.headers['cf-access-jwt-assertion'];
-    try { await verify(jwt); } catch (e) { return send(res, 401, { error: `unauthorized: ${e.message}` }); }
+    let who;
+    try { who = await verify(jwt); } catch (e) { return send(res, 401, { error: `unauthorized: ${e.message}` }); }
+    // Access admits whoever its policies allow; the door serves only the callers the queue's policy names.
+    if (!ALLOW.includes(who)) return send(res, 403, { error: 'forbidden: not named in the queue policy' });
     const chunks = []; let size = 0;
     for await (const c of req) {
       size += c.length;

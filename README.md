@@ -11,4 +11,9 @@ Install with `scripts/install.sh`, then edit `~/.config/laterq/policy.json`.
 Everything else is in `docs/tools/agent-queue.md`.
 Tests: `for t in scripts/test-*.sh; do bash "$t"; done`.
 
-Built for one machine and one owner: the push and merge scripts carry that owner's push-hours rules, so read them before use.
+Built for one machine and one owner, so read the scripts before use:
+- The push and merge scripts carry that owner's push-hours rules.
+- `AQ_SSH_INIT` defaults to `~/dotfiles/shell/ssh-agent-init.sh`, sourced before a push only if it exists; point it at your own script, or set it empty.
+- A job's sandbox may read `~/dotfiles/git`, where the owner's git config includes live; add your own include directory in `bin/later` if yours lives elsewhere.
+
+MIT licensed, see `LICENSE`.
