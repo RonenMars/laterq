@@ -1,0 +1,59 @@
+#!/bin/bash
+# agent-queue-deploy — run one deploy command from the policy file, in its dir, within the push hours.
+#
+#   agent-queue-deploy --name <name> --dir <abs dir> [--from <label>] -- <command> [args...]
+#
+# Queued with `later --deploy <name>`, which copies the command into the job, so /inbox approves exactly what runs.
+# The hours follow the repo the dir's origin names: PRIVATE or INTERNAL, or a repo in the policy's push_anytime,
+# has none; a public repo, or one whose visibility can't be read, is held 09:00-18:29 Sunday to Thursday, and a
+# held deploy stops with exit 1 and runs nothing (re-queue it for after 18:30).
+#
+# Test overrides: GH, GIT, AGENT_QUEUE_DIR (via agent-queue-log), AQ_POLICY, DEPLOY_NOW ("<weekday 1-7> <HHMM>").
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+GH=${GH:-/opt/homebrew/bin/gh}
+GIT=${GIT:-/opt/homebrew/bin/git}
+POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"
+
+NAME="" DIR="" FROM="-"
+while [ $# -gt 0 ]; do
+  case $1 in
+    --name) NAME=${2:-}; shift 2 ;;
+    --dir) DIR=${2:-}; shift 2 ;;
+    --from) FROM=${2:-}; shift 2 ;;
+    --) shift; break ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+[[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "--name must be a plain word" >&2; exit 2; }
+[[ "$DIR" == /* && -d "$DIR" ]] || { echo "--dir must be an existing absolute directory" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "a command is required after --" >&2; exit 2; }
+
+log() { echo "$(date '+%F %T') $*"; }
+alog() { "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" "$1" --job "deploy-$NAME" --repo "$REPO" --from "$FROM" --detail "$2" || true; }
+stop() { log "STOP: $*"; alog stopped "$*"; exit 1; }
+
+# Push window: held 09:00-18:29 Sunday to Thursday (weekday 5 and 6 are Friday and Saturday).
+hold() {
+  local dow hm
+  read -r dow hm <<<"${DEPLOY_NOW:-$(date '+%u %H%M')}"
+  [ "$dow" -ge 5 ] && [ "$dow" -le 6 ] && return 1
+  hm=$((10#$hm)); [ "$hm" -ge 900 ] && [ "$hm" -lt 1830 ]
+}
+anytime() { jq -e --arg r "$1" '(.push_anytime // []) | index($r) != null' "$POLICY" >/dev/null 2>&1; }
+
+REPO="" vis=""
+u=$("$GIT" -C "$DIR" remote get-url origin 2>/dev/null) && [[ "$u" =~ [:/]([^/:]+)/([^/]+)$ ]] &&
+  REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
+[ -n "$REPO" ] && { vis=$("$GH" repo view "$REPO" --json visibility -q .visibility 2>/dev/null) || vis=""; }
+case "$vis" in
+  PRIVATE|INTERNAL) ;;
+  *) { [ -n "$REPO" ] && anytime "$REPO"; } || ! hold || stop "held: ${REPO:-$DIR} is public or unreadable and the push hold is on" ;;
+esac
+
+log "deploy $NAME: $* (in $DIR)"
+cd "$DIR" || stop "cannot enter $DIR"
+"$@"; rc=$?
+if [ $rc = 0 ]; then alog deployed "$NAME"; else alog failed "$NAME exited $rc"; fi
+exit $rc

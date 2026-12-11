@@ -24,6 +24,29 @@
         "read_console_messages",
         "read_network_requests"
       ]
+    },
+    "web-accounts": {
+      "browser": {
+        "name": "Accounts",
+        "deviceId": "00000000-0000-0000-0000-000000000000"
+      },
+      "hosts": [],
+      "tools": [
+        "list_connected_browsers",
+        "select_browser",
+        "tabs_context_mcp",
+        "tabs_create_mcp",
+        "tabs_close_mcp",
+        "navigate",
+        "computer",
+        "find",
+        "form_input",
+        "read_page",
+        "get_page_text",
+        "read_console_messages",
+        "read_network_requests"
+      ],
+      "review": true
     }
   },
   "tokens": {
@@ -46,5 +69,15 @@
     "team_domain": "https://your-team.cloudflareaccess.com",
     "aud": "YOUR_ACCESS_AUD"
   },
-  "push_anytime": []
+  "push_anytime": [],
+  "deploys": {
+    "site": {
+      "dir": "/path/to/checkout",
+      "cmd": [
+        "/opt/homebrew/bin/vercel",
+        "deploy",
+        "--prod"
+      ]
+    }
+  }
 }

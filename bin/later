@@ -6,13 +6,16 @@
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
+#   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
 #   later list [--pile pending|inbox|running|done|failed]
 #   later move <job> --at HH:MM|YYYY-MM-DDTHH:MM [--token <name>]
 #   later cancel <job> [--chain] [--token <name>]
 #
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval unless --review.
 # --kind queues a prompt that gets a kind's tools instead of a worktree's (see KINDS below): web-test drives one
-# Chrome browser on the kind's hosts and has no file or shell tool.
+# Chrome browser on the kind's hosts and has no file or shell tool. A kind whose entry says review: true is always held.
+# --deploy queues the command the policy file lists under deploys.<name>, run in its dir by bin/agent-queue-deploy,
+# which refuses it in the push hold for a public repo. A deploy always waits in inbox/ for /inbox.
 # --token names a remote caller's entry in the policy file: the job types it may queue, its budget cap, and whether
 # its jobs skip inbox/ (they wait there unless the entry says review: false). move and cancel then touch only the
 # jobs queued with that token. No --token is a local caller with no limit beyond the ones below.
@@ -37,7 +40,7 @@ ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
-RUNS='merge-pr push-prs'   # script registry for --run: name -> bin/agent-queue-<name>
+RUNS='merge-pr push-prs deploy'   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
 POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
 token=
@@ -51,6 +54,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
+  later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
   later list [--pile pending|inbox|running|done|failed]
   later move <job> --at HH:MM|YYYY-MM-DDTHH:MM [--token <name>]
   later cancel <job> [--chain] [--token <name>]
@@ -60,6 +64,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
 review: false; move and cancel take only its own jobs. No --token: a local caller.
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
 --kind takes a prompt and no --cwd: web-test works in the one Chrome browser the kinds file names, on localhost pages only.
+--deploy queues the policy's command for <name> (deploys.<name>: dir and cmd); it always waits in inbox/.
 --review holds the job, prompt, --run or --kind, in inbox/ until /inbox approves it.
 list prints pending, inbox, running, and the jobs that landed in done or failed in the last day, as JSON lines.
 move gives a pending or inbox job a new due time (not running) and points queued dependents at its new name. cancel unschedules a pending or inbox job (not running); --chain also unschedules still-queued dependents. Cancelled jobs land in cancelled/, not failed/.
@@ -328,7 +333,7 @@ github_repo_of() {
   echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
 }
 
-at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=; kind=
+at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=; kind=; deploy=
 onlys=(); wts=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -341,6 +346,7 @@ while [[ $# -gt 0 ]]; do
     --review) dest=inbox; shift ;;
     --run) run=${2:-}; shift 2 ;;
     --kind) kind=${2:-}; shift 2 ;;
+    --deploy) deploy=${2:-}; shift 2 ;;
     --token) token=${2:-}; shift 2 ;;
     --repo) repo=${2:-}; shift 2 ;;
     --pr) pr=${2:-}; shift 2 ;;
@@ -353,6 +359,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 prompt="$*"
+if [[ -n "$deploy" ]]; then [[ -z "$run" || "$run" == deploy ]] || die "--deploy does not go with --run $run"; run=deploy; fi
 
 if [[ -n "$kind" ]]; then
   [[ -z "$run$cwd$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "--kind takes a prompt only: no --cwd, no --run and none of its options"
@@ -364,7 +371,9 @@ if [[ -n "$kind" ]]; then
   kdev=$(jq -er '.browser.deviceId | strings' <<<"$k") && [[ "$kdev" =~ ^[A-Za-z0-9-]+$ ]] ||
     die "kind $kind has no browser deviceId in $POLICY yet (docs/tools/agent-queue.md, Job kinds)"
   kname=$(jq -er '.browser.name | strings' <<<"$k") && [[ "$kname" =~ ^[A-Za-z0-9._-]+$ ]] || die "kind $kind: browser name must be a plain word"
+  [[ "$(jq -c .hosts <<<"$k")" != "[]" ]] || die "kind $kind has no hosts in $POLICY yet"
   khosts=$(jq -er '.hosts | join(",")' <<<"$k" 2>/dev/null) && [[ "$khosts" =~ ^[A-Za-z0-9.-]+(,[A-Za-z0-9.-]+)*$ ]] || die "kind $kind: hosts must be a list of plain host names"
+  case "$(jq -c .review <<<"$k")" in null|false) ;; true) dest=inbox ;; *) die "kind $kind: review must be true or false" ;; esac
   ktools=$(jq -er '.tools | join(",")' <<<"$k" 2>/dev/null) && [[ "$ktools" =~ ^[a-z_]+(,[a-z_]+)*$ ]] || die "kind $kind: tools must be a list of Chrome tool names"
 elif [[ -n "$run" ]]; then
   [[ " $RUNS " == *" $run "* ]] || die "--run must be one of: $RUNS"
@@ -381,6 +390,16 @@ elif [[ -n "$run" ]]; then
     push-prs)
       [[ -z "$repo$pr$branch" ]] || die "push-prs takes --only/--worktree, not --repo/--pr/--branch"
       [[ ${#onlys[@]} -gt 0 || ${#wts[@]} -gt 0 ]] || die "push-prs needs --only or --worktree"
+      ;;
+    deploy)
+      [[ -z "$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "a deploy takes only --deploy <name>"
+      [[ "$deploy" =~ ^[A-Za-z0-9._-]+$ ]] || die "a deploy needs --deploy <name>, a plain word"
+      d=$(jq -ec --arg n "$deploy" '.deploys[$n] | objects' "$POLICY" 2>/dev/null) ||
+        die "--deploy must be one of: $(jq -r '.deploys // {} | keys | join(" ")' "$POLICY" 2>/dev/null)"
+      ddir=$(jq -er '.dir | strings' <<<"$d") && [[ "$ddir" == /* && "$ddir" != *$'\n'* && -d "$ddir" ]] ||
+        die "deploy $deploy: dir must be an existing absolute directory"
+      jq -e '.cmd | arrays | length > 0 and all(.[]; type == "string")' <<<"$d" >/dev/null || die "deploy $deploy: cmd must be a non-empty list of words"
+      dest=inbox   # every deploy needs the owner's yes
       ;;
   esac
 else
@@ -445,6 +464,7 @@ stamp=$(stamp_at "$at") || exit 2
 if [[ -n "$run" ]]; then
   case "$run" in
     merge-pr) prompt="$run $repo ${pr:-$branch}" ;;
+    deploy) prompt="deploy $deploy"; repo=$(github_repo_of "$ddir") || repo= ;;
     push-prs)
       prompt=$run
       [[ ${#onlys[@]} -gt 0 ]] && prompt="$prompt ${onlys[*]}"
@@ -470,6 +490,10 @@ if [[ -n "$run" ]]; then
       if [[ ${#wts_canon[@]} -gt 0 ]]; then for w in "${wts_canon[@]}"; do body+=(--worktree "$w"); done; fi
       body+=(--from "$from")
       ;;
+    deploy)
+      body=(exec "$BIN/agent-queue-deploy" --name "$deploy" --dir "$ddir" --from "$from" --)
+      while IFS= read -r -d "" w; do body+=("$w"); done < <(jq -j '.cmd[] | ., "\u0000"' <<<"$d")
+      ;;
   esac
   tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
   {
@@ -487,6 +511,7 @@ if [[ -n "$run" ]]; then
   mv "$tmp" "$Q/$dest/$name"
   detail=$run
   [[ -n "$branch" ]] && detail="$run branch $branch"
+  [[ -n "$deploy" ]] && detail="deploy $deploy"
   "$(cd "$(dirname "$0")" && pwd)/agent-queue-log" queued --job "$name" --repo "$repo" --from "$from" --pr "$pr" --detail "$detail${token:+, token $token}" || true
   echo "$Q/$dest/$name"
   [[ "$dest" == inbox ]] && echo "waiting for approval: run /inbox in Claude Code" >&2

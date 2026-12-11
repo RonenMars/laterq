@@ -396,6 +396,51 @@ check "a token can cancel its own job, and --chain skips dependents that are not
 check "a local cancel still takes any job" '"$LATER" cancel "$(basename "$oj")" >/dev/null && [ -f "$TQ/cancelled/$(basename "$oj")" ]'
 check "--help shows --token" '"$LATER" --help | grep -q -- "--token"'
 
+# Held kinds: a kind whose policy entry says review: true always waits in inbox/.
+kinds() { jq -n '{kinds: {"web-accounts": ({browser: {name: "JobsClaudet", deviceId: "dev-2"}, hosts: ["analytics.google.com"], tools: ["select_browser", "navigate"]} + '"$1"')}, tokens: {}}' > "$AQ_POLICY"; }
+kinds '{review: true}'
+ka=$("$LATER" --kind web-accounts "read the report" 2>"$T/err"); rc=$?
+check "a kind with review: true is held in inbox/ without --review" '[ $rc = 0 ] && [ "$(dirname "$ka")" = $TQ/inbox ] && grep -q /inbox $T/err'
+kinds '{review: false}'; kf=$("$LATER" --kind web-accounts "read the report" 2>/dev/null)
+check "a kind with review: false queues in pending/" '[ "$(dirname "$kf")" = $TQ/pending ]'
+kinds '{review: "true"}'; check "a kind review that is not a boolean is refused" 'fails --kind web-accounts "read the report"'
+kinds '{hosts: []}'; "$LATER" --kind web-accounts "read the report" 2>"$T/err"
+check "a kind with no hosts yet says so" 'grep -q "no hosts" $T/err'
+
+# Deploys: `later --deploy <name>` queues the policy's command for that name, always held for /inbox.
+D=$T/dep; mkdir -p "$D"; /opt/homebrew/bin/git -C "$D" init -q; /opt/homebrew/bin/git -C "$D" remote add origin git@github.com:o/site.git
+dep() { jq -n --arg d "$D" '{deploys: ({site: {dir: $d, cmd: ["vercel", "deploy", "--prod"]}} + '"${1:-{\}}"'), tokens: {deployer: {allow: ["deploy"], review: false}, remote: {allow: ["prompt"]}}}' > "$AQ_POLICY"; }
+dep
+dj=$("$LATER" --deploy site --from codex --at 21:15 2>"$T/err"); rc=$?
+check "a deploy is always held in inbox/" '[ $rc = 0 ] && [ "$(dirname "$dj")" = $TQ/inbox ] && grep -q /inbox $T/err'
+check "a deploy job is a run job keyed by its repo" 'grep -qx "# run: deploy" "$dj" && grep -qx "# repo: o/site" "$dj" && grep -qx "# from: codex" "$dj"'
+check "a deploy job runs the deploy script with the policy command" 'grep -qx "exec /x/bin/agent-queue-deploy --name site --dir $D --from codex -- vercel deploy --prod" "$dj"'
+check "a deploy job is a valid shell script" 'bash -n "$dj"'
+check "a deploy logs a queued event naming it" 'jq -s -e "map(select(.event == \"queued\" and .job == \"$(basename "$dj")\" and .detail == \"deploy site\")) | length == 1" $TL >/dev/null'
+check "list shows a deploy job as deploy" '"$LATER" list | jq -s -e "map(select(.name == \"$(basename "$dj")\" and .kind == \"deploy\")) | length == 1" >/dev/null'
+"$LATER" --deploy nope 2>"$T/err"; rc=$?
+check "an unknown deploy is refused and the names are listed" '[ $rc = 2 ] && grep -q site $T/err'
+check "a deploy name that is not a plain word is refused" 'fails --deploy "site\"]"'
+check "--run deploy needs --deploy" 'fails --run deploy'
+check "a deploy takes no prompt, --cwd or other run options" 'fails --deploy site "now" && fails --deploy site --cwd "$W" && fails --deploy site --repo o/r && fails --deploy site --only r/w'
+dep; check "a deploy does not go with another --run" 'fails --run merge-pr --deploy site'
+check "a deploy does not go with --kind" 'fails --deploy site --kind web-test "x"'
+dep '{"a b": {dir: "'"$D"'", cmd: ["true"]}}'; check "a deploy the policy names with a space is refused" 'fails --deploy "a b"'
+dep '{site: {dir: "'"$T"'/nodir", cmd: ["true"]}}'; check "a deploy dir that does not exist is refused" 'fails --deploy site'
+dep '{site: {dir: ".", cmd: ["true"]}}'; check "a relative deploy dir is refused" 'fails --deploy site'
+dep '{site: {dir: "'"$D"'", cmd: []}}'; check "a deploy with no command is refused" 'fails --deploy site'
+dep '{site: {dir: "'"$D"'", cmd: "vercel deploy"}}'; check "a deploy command that is not a list is refused" 'fails --deploy site'
+dep '{site: {dir: "'"$D"'", cmd: ["vercel", 3]}}'; check "a deploy command with a non-string word is refused" 'fails --deploy site'
+mkdir -p "$T/sb"; printf '#!/bin/bash\npwd > %s/sb/pwd; printf "%%s\\n" "$@" > %s/sb/args\n' "$T" "$T" > "$T/sb/agent-queue-deploy"; chmod +x "$T/sb/agent-queue-deploy"
+dep '{site: {dir: "'"$D"'", cmd: ["echo", "$(touch '"$T"'/pwn)", "a b;c"]}}'
+dq=$(AQ_BIN=$T/sb "$LATER" --deploy site 2>/dev/null); bash "$dq"
+check "deploy command words reach the script literally" '[ ! -e $T/pwn ] && [ "$(tail -3 $T/sb/args | tr "\n" "|")" = "echo|\$(touch $T/pwn)|a b;c|" ]'
+dep
+check "a token not allowed deploy may not queue one" 'fails --token remote --deploy site'
+dt=$("$LATER" --token deployer --deploy site 2>/dev/null)
+check "a token allowed deploy queues it, still held despite review: false" '[ "$(dirname "$dt")" = $TQ/inbox ] && grep -qx "# token: deployer" "$dt"'
+check "--help shows --deploy" '"$LATER" --help | grep -q -- "--deploy"'
+
 # Defaults: with AQ_BIN and AQ_POLICY unset, later runs its own bin/ and reads ~/.config/laterq/policy.json.
 mkdir -p "$T/dh/.config/laterq"; DBIN=$(cd "$HERE/../bin" && pwd)
 dj=$(env -u AQ_BIN -u AQ_POLICY HOME="$T/dh" "$LATER" --run push-prs --only r/w --at 21:15 --from codex 2>/dev/null)

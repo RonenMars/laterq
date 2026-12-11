@@ -23,11 +23,12 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
-| `~/.config/laterq/policy.json` (template: `config/agent-queue/policy.example.json`) | `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) a kind task (`--kind web-test`, `--kind web-accounts`, see Job kinds) or a deploy (`--deploy <name>`, see Deploys); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `~/.config/laterq/policy.json` (template: `config/agent-queue/policy.example.json`) | `deploys`: the named deploy commands (see Deploys). `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
 | `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
 | `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
 | `LaunchAgents/com.ronenmars.agent-queue-intake.plist.tmpl` | Runs `later intake` when a request file lands, and every 60s |
+| `bin/agent-queue-deploy` | Runs one deploy command the policy lists, in its dir, unless the push hold applies to the dir's repo (see Deploys) |
 | `bin/agent-queue-chrome-gate` | Hook of a kind job: refuses every tool until the job has selected the kind's browser, any other browser, and `navigate` to a host outside the kind's list |
 
 ## A job
@@ -91,7 +92,7 @@ Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs 
 
 Added 2026-12-10. A kind is a third job shape beside the prompt job and the script job: a prompt that gets a fixed set of tools instead of a worktree.
 The kinds live under `kinds` in `~/.config/laterq/policy.json` (until step 4 of the later-queue MCP design, `config/agent-queue/kinds.json`); `later --kind <name> "<prompt>"` refuses a name that is not in it and lists the ones that are.
-One kind exists: `web-test`, a prompt that works in one Chrome browser, on local pages only.
+Two kinds exist: `web-test`, a prompt that works in one Chrome browser, on local pages only, and `web-accounts` (added 2026-12-11, step 7 of the design), the same shape in a profile signed in to the sites the owner chose (see below).
 
 ```bash
 later --kind web-test --at 21:15 --from cursor "Open http://localhost:3000/ and check that a note can be added, edited and deleted"
@@ -112,9 +113,17 @@ The job carries a `# kind:` header and no `# repo:`, so kind jobs share the `_de
 
 - `browser.deviceId` is the id of the one browser the job may use, and `browser.name` is what the job and its error messages call it. While the id is empty `later --kind web-test` refuses, so emptying it turns the kind off.
 - `hosts` are the only hosts `navigate` may open, on any port, over http or https.
+- `review: true` holds every job of the kind in `inbox/`, whoever queued it and whatever its token says; a value that is not a boolean is refused.
 - `tools` are Chrome tool names; the job gets these and nothing else. `javascript_tool`, the upload tools, `gif_creator`, `switch_browser` and `browser_batch` are left out on purpose.
 
 `later` copies these values into the job's command line and hook command, so it accepts plain characters only (letters, digits, `.`, `-`, `_`) and refuses the kind otherwise.
+
+### web-accounts
+
+A `web-accounts` job works like a `web-test` job, in its own Chrome profile (`JobsClaudet` on the owner's Mac, chosen 2026-12-11), which is signed in only to the sites these jobs may use. Its policy entry says `review: true`, so every job waits for `/inbox`.
+It ships with no hosts: `later --kind web-accounts` refuses ("has no hosts yet") until you list the sites in `hosts`, which turns the kind on.
+A job never types a password: a sign-in page stops it, and you sign in to the profile by hand.
+The limits below apply as they are, with one difference: a link that leaves the listed hosts lands in a profile that holds only the logins you gave it.
 
 ### What a web-test job can do
 
@@ -156,6 +165,27 @@ A rehearsal the same day went through the real queue: a job queued with `later -
 The real run, also 2026-12-10, used the tracked kinds file and the `Jobs` profile: queued at 11:34:56, started by the launchd runner on the next tick, done by 11:35:53, with the same POST, PUT and DELETE in the server's log, and the tab it opened closed again.
 
 Not verified: whether a browser's `deviceId` survives a Chrome restart or an extension update; a job that starts while the profile's window is closed (expected: it fails with the "never selected" message); and a real job trying another browser or another host, which the model declined to attempt, so those refusals rest on the tests.
+
+## Deploys
+
+Added 2026-12-11 (step 7). A deploy is a command the policy file names, never a prompt and never a model:
+
+```json
+{ "deploys": { "site": { "dir": "/Users/you/dev/site", "cmd": ["/opt/homebrew/bin/vercel", "deploy", "--prod"] } } }
+```
+
+```bash
+later --deploy site --at 21:00 --from cursor
+```
+
+- `later --deploy <name>` checks the entry (a plain-word name, an existing absolute `dir`, `cmd` a non-empty list of strings) and copies `dir` and every word of `cmd`, quoted, into the job: `/inbox` shows, and approval runs, exactly that command. Editing the policy later does not change a queued job.
+- A deploy always lands in `inbox/`, with or without a token, and a token must list `deploy` in `allow`. The MCP door does not queue deploys.
+- The job carries `# run: deploy` and `# repo: <owner/name>` from the dir's origin, so it runs one at a time with that repo's merges and pushes.
+- `bin/agent-queue-deploy` reads the dir's repo when the job runs. A PRIVATE or INTERNAL repo, or one in `push_anytime`, has no hours. A public repo, one whose visibility `gh` cannot read, or a dir with no origin, is held 09:00-18:29 Sunday to Thursday: the job stops with exit 1, runs nothing and lands in `failed/` with "held"; queue it again for 18:30 or later.
+- The command runs in `dir` with the runner's PATH (`/opt/homebrew/bin`, `~/.local/bin`, the system dirs), so give `cmd[0]` as an absolute path when the tool lives elsewhere (an nvm global, for one). Its exit code is the job's; the activity log gets `deployed` or `failed`.
+
+`scripts/test-agent-queue-deploy.sh` (21 checks) runs it against a fake `gh`: the hold edges (Thursday 18:29 and 18:30, Sunday 08:59 and 09:00, Friday and Saturday), PRIVATE, INTERNAL, an unreadable visibility, no origin, `push_anytime`, the working dir and the exit code. `scripts/test-later-run.sh` checks the queueing (247 checks in all). A mutant check broke each new rule once (23 mutants over `later` and the deploy script): all were caught, two only after a test was added.
+Not verified: a real deploy, since no entry is in the owner's policy yet.
 
 ## `agent-queue-push-prs`
 
