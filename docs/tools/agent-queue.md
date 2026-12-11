@@ -185,7 +185,7 @@ later --deploy site --at 21:00 --from cursor
 - The command runs in `dir` with the runner's PATH (`/opt/homebrew/bin`, `~/.local/bin`, the system dirs), so give `cmd[0]` as an absolute path when the tool lives elsewhere (an nvm global, for one). Its exit code is the job's; the activity log gets `deployed` or `failed`.
 
 `scripts/test-agent-queue-deploy.sh` (21 checks) runs it against a fake `gh`: the hold edges (Thursday 18:29 and 18:30, Sunday 08:59 and 09:00, Friday and Saturday), PRIVATE, INTERNAL, an unreadable visibility, no origin, `push_anytime`, the working dir and the exit code. `scripts/test-later-run.sh` checks the queueing (247 checks in all). A mutant check broke each new rule once (23 mutants over `later` and the deploy script): all were caught, two only after a test was added.
-Not verified: a real deploy, since no entry is in the owner's policy yet.
+Verified live 2026-12-11: a `vercel redeploy <domain> --environment production` entry, with `cmd` naming nvm's `node` and the CLI's `vc.js` by absolute path, ran from `/inbox` approval to an aliased, Ready production deployment in 82 seconds, and logged `deployed`. A redeploy rebuilds the live commit, so it never ships a stale local checkout, which `vercel deploy --prod` would.
 
 ## `agent-queue-push-prs`
 
