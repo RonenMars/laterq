@@ -1,5 +1,7 @@
 # laterq
 
+<p align="center"><img src="assets/laterq.png" alt="laterq" width="640"></p>
+
 A launchd queue that runs Claude Code jobs on a Mac at a set time, plus an MCP door so a remote Claude can queue them through Cloudflare Access.
 
 - `bin/later` queues, lists, moves and cancels jobs, and is the only producer.
