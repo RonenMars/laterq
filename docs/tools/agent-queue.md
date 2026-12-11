@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file; the MCP door at later.example.com lets a Cloudflare Access service token reach later through later intake."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file; the MCP door at later.example.com lets a Cloudflare Access service token, or the owner signed in through Access managed OAuth from claude.ai, reach later through later intake."
 ---
 
 # Agent queue
@@ -252,6 +252,7 @@ The `tokens` object of `config/agent-queue/policy.json` holds one entry per name
 - `allow`: the job types the token may queue, by the name `later list` shows as `kind`: `prompt`, `merge-pr`, `push-prs`, or a kind such as `web-test`. A missing or non-list `allow` grants nothing.
 - `max_budget_usd`: the token's cap on `--budget`, at most the global $5; without it the global cap applies. It does not apply to `--run` jobs, which spend no model budget. A cap that is not a number or is above $5 refuses the job.
 - `access_client_id`: the Client ID of the Cloudflare Access service token that is this caller at the MCP door. An ID no entry names, or that two entries share, is refused.
+- `access_email`: the email of a person who signs in through Access (managed OAuth, see Chat clients) and is this caller at the MCP door. Matched exactly, the same refusals as `access_client_id`. An email is matched only against `access_email` and a Client ID only against `access_client_id`.
 - `review`: a token's jobs wait in `inbox/` for `/inbox` unless the entry says `review: false` (the boolean). `--review` still holds a job of a `review: false` token.
 
 `later` refuses a token name that is not a plain word (letters, digits, `.`, `_`, `-`), a name the file does not list or lists with a value that is not an object, a job type not in `allow`, and a budget over the cap. A token job carries a `# token: <name>` header line, its `queued` activity event says `token <name>` in `detail`, and `later list` shows the `token` field.
@@ -270,10 +271,10 @@ client ──CF-Access-Client-Id/Secret──▶ Cloudflare Access (app "later d
 launchd (WatchPaths) ──▶ later intake ──▶ later ... --token <name> ──▶ responses/<id>.json ──▶ door ──▶ client
 ```
 
-- **Edge.** Access refuses a request without a valid service token with 401 before it reaches the Mac. The app's only policy is a Service Auth (`non_identity`) rule naming the `later-remote` token, so no person can sign in.
-- **Door** (`bin/agent-queue-door.mjs`, Node stdlib only). Serves `POST /mcp` only (other paths 404, other methods 405, no event stream), JSON responses, bodies up to 256 KB. Every request needs a `Cf-Access-Jwt-Assertion` that is RS256, signed by a key in the team's JWKS (`<team>/cdn-cgi/access/certs`, refetched at most once a minute), with the team as `iss`, the app's AUD in `aud`, an unexpired numeric `exp`, and a `common_name` (the service token's Client ID); anything else gets 401. A door started without `AQ_TEAM_DOMAIN` and `AQ_AUD` refuses everything. Tools: `queue_job` (prompt up to 16 KB, optional `cwd`, `kind`, `at`, `depends_on`, `budget`, `review`, `from`), `list_jobs` (optional `pile`), `show_job`, `move_job`, `cancel_job`. `list_jobs` and `show_job` read `snapshot.json`; the others wait up to 20 s for intake's answer.
+- **Edge.** Access refuses a request without a valid service token or OAuth access token with 401 before it reaches the Mac. The app has two policies: a Service Auth (`non_identity`) rule naming the `later-remote` token, and since step 6 an Allow rule for the owner's email (see Chat clients).
+- **Door** (`bin/agent-queue-door.mjs`, Node stdlib only). Serves `POST /mcp` only (other paths 404, other methods 405, no event stream), JSON responses, bodies up to 256 KB. Every request needs a `Cf-Access-Jwt-Assertion` that is RS256, signed by a key in the team's JWKS (`<team>/cdn-cgi/access/certs`, refetched at most once a minute), with the team as `iss`, the app's AUD in `aud`, an unexpired numeric `exp`, and either a `common_name` (the service token's Client ID) or, without one, an `email` holding an `@` (a signed-in person); anything else gets 401. A JWT with a `common_name` is judged by it alone, never by an email beside it. A door started without `AQ_TEAM_DOMAIN` and `AQ_AUD` refuses everything. Tools: `queue_job` (prompt up to 16 KB, optional `cwd`, `kind`, `at`, `depends_on`, `budget`, `review`, `from`), `list_jobs` (optional `pile`), `show_job`, `move_job`, `cancel_job`. `list_jobs` and `show_job` read `snapshot.json`; the others wait up to 20 s for intake's answer.
 - **Container** (`bin/agent-queue-door up`). `gcr.io/distroless/nodejs24-debian13:nonroot` (no shell), read-only root, all capabilities dropped, `no-new-privileges`, 128 MB, 64 pids, published on `127.0.0.1:8795` only. It mounts the script read-only and `~/.agent-queue/door` as `/queue`, and sees nothing else: no queue piles, no policy, no credentials.
-- **Intake** (`later intake`, launchd on `WatchPaths` plus every 60s). Claims each request, verifies the JWT again with the team and AUD from the policy's `access` section (a door that was broken into cannot choose a token), maps `common_name` to exactly one `tokens` entry by `access_client_id`, and runs `later` with that `--token` last, so a field cannot swap it. Arguments must be strings or booleans; the prompt goes after `--`. A queue request without `budget` gets the token's cap when it is under the $2 default. The answer is `{ok, job, pile}` or `{ok: false, error}` with later's own refusal; a refusal is logged as a `door-refused` activity event. Intake also deletes answers older than a day and rewrites `snapshot.json` (the `later list` output, no prompt text).
+- **Intake** (`later intake`, launchd on `WatchPaths` plus every 60s). Claims each request, verifies the JWT again with the team and AUD from the policy's `access` section (a door that was broken into cannot choose a token), maps the caller to exactly one `tokens` entry (a Client ID by `access_client_id`, an email by `access_email`; a Client ID never holds an `@`), and runs `later` with that `--token` last, so a field cannot swap it. Arguments must be strings or booleans; the prompt goes after `--`. A queue request without `budget` gets the token's cap when it is under the $2 default. The answer is `{ok, job, pile}` or `{ok: false, error}` with later's own refusal; a refusal is logged as a `door-refused` activity event. Intake also deletes answers older than a day and rewrites `snapshot.json` (the `later list` output, no prompt text).
 
 The policy's `access` section:
 
@@ -294,9 +295,24 @@ claude mcp add --transport http later https://later.example.com/mcp \
 
 A new caller is a new service token, a new `tokens` entry with its `access_client_id`, and the token added to the Access app's policy. To shut the door: `bin/agent-queue-door down`, or revoke the service token in Zero Trust.
 
+### Chat clients (managed OAuth)
+
+Added 2026-12-11 (stage 1, step 6). claude.ai (web, desktop, mobile) cannot send the service token's two headers, so the Access app also acts as an OAuth authorization server (`oauth_configuration`, a Cloudflare beta). A connector added in claude.ai finds it from the edge's 401 (`resource_metadata`), registers itself (dynamic client registration), and sends the owner to Access's one-time PIN sign-in. The door then gets an ordinary Access JWT with the owner's `email`, which maps to the `chat` token: prompt jobs only, a $1 cap, held in `inbox/`.
+
+| Setting | Value |
+|---|---|
+| Allow policy | "owner sign-in (chat clients)", include the owner's email; precedence 2, after the service-token rule |
+| Dynamic client registration | redirect `https://claude.ai/api/mcp/auth_callback`, plus any on localhost and 127.0.0.1 (Claude Code) |
+| Access token lifetime | 15m |
+| Sign-in session | 336h (two weeks); Access re-checks the policies at every refresh |
+
+Add it in claude.ai: Settings → Connectors → Add custom connector, URL `https://later.example.com/mcp`, OAuth with automatic registration, then sign in with the one-time PIN. A connector added on the web is meant to show in the mobile apps too (not yet checked). Claude Code can use the same sign-in with `claude mcp add --transport http later https://later.example.com/mcp` and no headers.
+
+With OAuth on, Access answers non-browser clients with 401 instead of a redirect; the service-token callers are unchanged (checked 2026-12-11: `tools/list` with the `later-remote` headers). To shut the chat path only: delete the Allow policy, or set `oauth_configuration.enabled` to false.
+
 ### Verified and not
 
-`scripts/test-agent-queue-door.sh` (69 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal.
+`scripts/test-agent-queue-door.sh` (76 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Not yet checked: a real claude.ai connector sign-in and a job queued by it, and whether the connector shows in the mobile apps.
 
 ## Activity log and daily report
 

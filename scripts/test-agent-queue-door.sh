@@ -19,7 +19,8 @@ TEAM=https://team.example.com AUD=aud-1
 pol() {
   jq -n --arg team "$TEAM" --arg aud "$AUD" --argjson t "${1:-null}" '{access: {team_domain: $team, aud: $aud}, kinds: {},
     tokens: ($t // {remote: {allow: ["prompt"], max_budget_usd: 1, access_client_id: "cid-remote.access"},
-                    other: {allow: ["prompt"], access_client_id: "cid-other.access"}})}' >"$AQ_POLICY"
+                    other: {allow: ["prompt"], access_client_id: "cid-other.access"},
+                    chat: {allow: ["prompt"], max_budget_usd: 1, access_email: "me@example.com"}})}' >"$AQ_POLICY"
 }
 pol
 
@@ -82,7 +83,17 @@ r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"common_name":"cid-remote
 r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"common_name":"cid-remote.access"}' '{"alg":"none"}')"); check "an unsigned token is refused" 'refused "$r"'
 r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"common_name":"cid-remote.access"}' '{"alg":"RS384"}')"); check "a token that names another algorithm is refused" 'refused "$r"'
 r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"common_name":"cid-remote.access"}' '{"kid":"k9"}')"); check "a token naming an unknown key is refused" 'refused "$r"'
-r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"sub":"me@example.com","email":"me@example.com"}')"); check "a person's token (no service token) is refused" 'refused "$r"'
+r=$(req queue '{"prompt":"from my phone","cwd":"'"$W"'"}' "$(jwt '{"sub":"u-1","email":"me@example.com"}')")
+check "a person whose email a policy entry names queues under that token, held" 'jq -e ".ok == true and .pile == \"inbox\"" <<<"$r" >/dev/null && grep -qx "# token: chat" "$T/q/inbox/$(jq -r .job <<<"$r")"'
+before=$(jobs_now)
+r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"sub":"u-2","email":"stranger@example.com"}')"); check "a person whose email no entry names is refused" 'refused "$r"'
+r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"sub":"u-1"}')"); check "a token with neither a service token nor an email is refused" 'refused "$r"'
+r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"sub":"u-1","email":"cid-remote.access"}')"); check "an email without an @ is refused, even one that equals a Client ID" 'refused "$r"'
+r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"sub":"u-1","email":["me@example.com"]}')"); check "an email that is not a string is refused" 'refused "$r"'
+r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"common_name":"cid-stranger","email":"me@example.com"}')"); check "a service token is judged by its Client ID, never by an email beside it" 'refused "$r"'
+pol '{"remote": {"allow": ["prompt"], "access_client_id": "me@example.com"}}'
+r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' "$(jwt '{"sub":"u-1","email":"me@example.com"}')"); check "an email matches access_email only, not a Client ID field" 'refused "$r"'
+pol
 r=$(req queue '{"prompt":"words of a stranger","cwd":"'"$W"'"}' "$(jwt '{"common_name":"cid-stranger"}')"); check "a service token no policy entry names is refused, not run as a local caller" 'refused "$r"'
 r=$(req queue '{"prompt":"x","cwd":"'"$W"'"}' ""); check "a request without a token is refused" 'refused "$r"'
 r=$(req queue '{"prompt":"x","cwd":"'"$W"'","budget":"3"}'); check "the token's budget cap still applies" 'refused "$r"'
@@ -146,7 +157,8 @@ call() { rpc "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\"
 
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' ""); check "a request without an Access token gets 401" '[ "${r%% *}" = 401 ]'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(KEY=bad jwt)"); check "a request with a forged token gets 401" '[ "${r%% *}" = 401 ]'
-r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"sub":"me@example.com"}')"); check "a person's token gets 401 at the door" '[ "${r%% *}" = 401 ]'
+r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"sub":"me@example.com"}')"); check "a token with neither a service token nor an email gets 401 at the door" '[ "${r%% *}" = 401 ]'
+r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$(jwt '{"sub":"u-1","email":"me@example.com"}')"); check "a person's token (Access sign-in) passes the door" '[ "${r%% *}" = 200 ]'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}')
 check "initialize answers with the client's version and a tools capability" '[ "${r%% *}" = 200 ] && jq -e ".result.protocolVersion == \"2025-06-18\" and (.result.capabilities.tools | type == \"object\") and .result.serverInfo.name == \"later\"" <<<"${r#* }" >/dev/null'
 r=$(rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{}}}')

@@ -249,9 +249,11 @@ intake_one() {
   errf=$(mktemp)
   cn=$(printf '%s' "$jwt" | AQ_TEAM_DOMAIN=$team AQ_AUD=$aud node "$self/agent-queue-door.mjs" verify 2>"$errf") ||
     { door_refuse "token refused: $(head -1 "$errf")"; rm -f "$errf"; return; }
-  tname=$(jq -r --arg c "$cn" '[.tokens | to_entries[] | select((.value | type) == "object" and .value.access_client_id == $c) | .key]
+  # verify printed a service token's Client ID (no @) or a signed-in person's email (one @); each matches its own field.
+  tname=$(jq -r --arg c "$cn" '(if ($c | contains("@")) then "access_email" else "access_client_id" end) as $f
+    | [.tokens | to_entries[] | select((.value | type) == "object" and .value[$f] == $c) | .key]
     | if length == 1 then .[0] else empty end' "$POLICY" 2>/dev/null)
-  [[ -n "$tname" ]] || { door_refuse "no single policy token for Client ID $cn"; rm -f "$errf"; return; }
+  [[ -n "$tname" ]] || { door_refuse "no single policy token for $cn"; rm -f "$errf"; return; }
   jq -e '.args | type == "object" and all(.[]; type == "string" or type == "boolean")' "$f" >/dev/null 2>&1 ||
     { door_refuse "token $tname: arguments must be strings"; rm -f "$errf"; return; }
   op=$(jq -r '.op | strings' "$f")

@@ -25,6 +25,11 @@
       "allow": ["prompt"],
       "max_budget_usd": 1,
       "access_client_id": "CLIENT_ID.access"
+    },
+    "chat": {
+      "allow": ["prompt"],
+      "max_budget_usd": 1,
+      "access_email": "you@example.com"
     }
   },
   "access": {

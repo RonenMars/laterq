@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // agent-queue-door — the internet-facing half of the later queue: an MCP server a remote caller reaches through the
-// Cloudflare Tunnel, behind an Access application that lets in only service tokens.
+// Cloudflare Tunnel, behind an Access application that lets in service tokens and, through Access managed OAuth, its owner.
 //
 //   agent-queue-door.mjs serve    MCP over streamable HTTP on AQ_DOOR_PORT (default 8790), POST /mcp, JSON answers only
-//   agent-queue-door.mjs verify   read an Access JWT on stdin, print its service token Client ID or exit 1
+//   agent-queue-door.mjs verify   read an Access JWT on stdin, print its service token Client ID or its email, or exit 1
 //
 // The door holds no policy and runs no job. It checks the Access JWT on every request, drops queue, move and cancel
 // requests in $AQ_DOOR_DIR/requests/ for `later intake` (which checks the JWT again on the Mac and maps the Client ID
@@ -38,7 +38,7 @@ async function loadKeys() {
   keys = new Map(jwks.keys.filter((k) => k.kty === 'RSA').map((k) => [k.kid, crypto.createPublicKey({ key: k, format: 'jwk' })]));
 }
 
-// The Client ID of the service token an Access JWT was issued to; throws for anything else.
+// Who an Access JWT was issued to: a service token's Client ID, or the signed-in person's email; throws for anything else.
 export async function verify(jwt) {
   if (!TEAM || !AUD) throw new Error('door has no Access team domain or audience');
   const parts = String(jwt || '').split('.');
@@ -55,9 +55,14 @@ export async function verify(jwt) {
   if (!(Array.isArray(c.aud) ? c.aud : [c.aud]).includes(AUD)) throw new Error('token for another application');
   if (!(typeof c.exp === 'number' && c.exp > now)) throw new Error('token expired');
   if (typeof c.nbf === 'number' && c.nbf > now + 60) throw new Error('token not valid yet');
-  // A service token's JWT names it in common_name and has an empty sub; a person's has an email instead.
-  if (typeof c.common_name !== 'string' || !/^[A-Za-z0-9._-]+$/.test(c.common_name)) throw new Error('not a service token');
-  return c.common_name;
+  // A service token's JWT names it in common_name and has an empty sub; a person's has an email instead. A Client ID
+  // never holds an @ and an email always does, so intake tells them apart by it.
+  if (c.common_name) {
+    if (typeof c.common_name !== 'string' || !/^[A-Za-z0-9._-]+$/.test(c.common_name)) throw new Error('bad service token name');
+    return c.common_name;
+  }
+  if (!c.email?.includes?.('@')) throw new Error('no service token or email');
+  return c.email;
 }
 
 const str = { type: 'string' };

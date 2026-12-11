@@ -333,7 +333,7 @@ rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/nojq:$T/stub:$PATH" ba
 check "a kind job whose settings cannot be built stops before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
 
 # Tokens: `later --token <name>` is a remote caller; the policy file says what it may queue. No token is a local caller.
-check "the tracked policy file has web-test and only the capped, reviewed remote token" 'jq -e ".kinds[\"web-test\"].hosts and (.tokens | keys) == [\"remote\"] and .tokens.remote.allow == [\"prompt\"] and .tokens.remote.max_budget_usd == 1 and (.tokens.remote.review != false) and (.tokens.remote.access_client_id | endswith(\".access\")) and (.access.aud | length) > 0" "$HERE/../config/agent-queue/policy.json" >/dev/null'
+check "the tracked policy file has web-test and only the capped, reviewed remote and chat tokens" 'jq -e ".kinds[\"web-test\"].hosts and (.tokens | keys) == [\"chat\",\"remote\"] and all(.tokens[]; .allow == [\"prompt\"] and .max_budget_usd == 1 and .review != false) and (.tokens.remote.access_client_id | endswith(\".access\")) and (.tokens.chat.access_email | contains(\"@\")) and (.access.aud | length) > 0" "$HERE/../config/agent-queue/policy.json" >/dev/null'
 export AGENT_QUEUE_DIR=$T/tq AQ_BIN=/x/bin; TQ=$T/tq; TL=$T/tq/activity.jsonl
 W=$T/root/r/w
 pol() { jq -n '{kinds: {"web-test": {browser: {name: "jobs-test", deviceId: "dev-1"}, hosts: ["localhost"], tools: ["select_browser", "navigate"]}},
