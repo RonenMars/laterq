@@ -1,8 +1,14 @@
 {
   "kinds": {
     "web-test": {
-      "browser": { "name": "Jobs", "deviceId": "00000000-0000-0000-0000-000000000000" },
-      "hosts": ["localhost", "127.0.0.1"],
+      "browser": {
+        "name": "Jobs",
+        "deviceId": "00000000-0000-0000-0000-000000000000"
+      },
+      "hosts": [
+        "localhost",
+        "127.0.0.1"
+      ],
       "tools": [
         "list_connected_browsers",
         "select_browser",
@@ -22,12 +28,16 @@
   },
   "tokens": {
     "remote": {
-      "allow": ["prompt"],
+      "allow": [
+        "prompt"
+      ],
       "max_budget_usd": 1,
       "access_client_id": "CLIENT_ID.access"
     },
     "chat": {
-      "allow": ["prompt"],
+      "allow": [
+        "prompt"
+      ],
       "max_budget_usd": 1,
       "access_email": "you@example.com"
     }
@@ -35,5 +45,6 @@
   "access": {
     "team_domain": "https://your-team.cloudflareaccess.com",
     "aud": "YOUR_ACCESS_AUD"
-  }
+  },
+  "push_anytime": []
 }

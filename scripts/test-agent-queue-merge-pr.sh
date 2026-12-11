@@ -122,10 +122,10 @@ setup; echo PRIVATE > "$S/vis"; NOW="2 1000" run_merge; rc=$?
 check "private repo has no hours" '[ $rc = 0 ] && merged'
 setup; echo INTERNAL > "$S/vis"; NOW="2 1000" run_merge; rc=$?
 check "internal repo has no hours" '[ $rc = 0 ] && merged'
-setup; echo PUBLIC > "$S/vis"; mv "$T/wt/r" "$T/wt/public-repo"; NOW="2 1000"
-GH=$T/bin/gh AGENT_QUEUE_DIR=$T/q AGENT_QUEUE_WORKTREES=$T/wt AGENT_QUEUE_NOTIFY=$T/notify MERGE_POLL=0.05 MERGE_SETTLE=0 MERGE_TIMEOUT_DEFAULT=2 MERGE_NOW="2 1000" \
-  "$MERGE" --repo owner/public-repo --pr 7 > "$T/out" 2>&1; rc=$?
-check "owner/public-repo has no hours" '[ $rc = 0 ] && merged'
+setup; echo PUBLIC > "$S/vis"; echo '{"push_anytime": ["o/r"]}' > "$T/anytime.json"; NOW="2 1000" AQ_POLICY=$T/anytime.json run_merge; rc=$?
+check "a repo in the policy's push_anytime has no hours" '[ $rc = 0 ] && merged'
+setup; echo PUBLIC > "$S/vis"; echo '{"push_anytime": ["o/other"]}' > "$T/anytime.json"; NOW="2 1000" AQ_POLICY=$T/anytime.json run_merge; rc=$?
+check "a public repo not in push_anytime is held" '[ $rc = 1 ] && ! merged'
 
 # --- worktree
 setup; $GIT -C "$T/work" worktree remove --force "$T/wt/r/feat"; run_merge; rc=$?

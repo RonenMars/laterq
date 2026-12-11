@@ -248,6 +248,8 @@ The `tokens` object of `~/.config/laterq/policy.json` holds one entry per name. 
 
 `later` refuses a token name that is not a plain word (letters, digits, `.`, `_`, `-`), a name the file does not list or lists with a value that is not an object, a job type not in `allow`, and a budget over the cap. A token job carries a `# token: <name>` header line, its `queued` activity event says `token <name>` in `detail`, and `later list` shows the `token` field.
 
+Beside `tokens`, the policy's top-level `push_anytime` lists `owner/name` repos that `push-prs` and `merge-pr` treat as having no push hours, whatever their visibility (default empty; matched exactly).
+
 `later list` ignores tokens: every caller sees the whole queue, which holds no prompt text. `later move <job> ... --token <name>` and `later cancel <job> ... --token <name>` refuse a job that was not queued with that token, and a token taken out of the file can no longer touch its old jobs. A job's token is read from its header lines only, so a prompt line that reads `# token: ...` claims nothing. `cancel --chain --token <name>` skips dependents that are not the token's, along with their own dependents; those stay queued and `list` flags them `waiting_on_cancelled`. A token's `move` still rewrites the `# depends-on:` line of other callers' dependents, as a local move does, so they follow the job to its new name.
 
 Test override: `AQ_POLICY` points `later` at another policy file (it replaced `AQ_KINDS`).

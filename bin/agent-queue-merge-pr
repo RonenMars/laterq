@@ -8,7 +8,7 @@
 # It never resolves conflicts, retries CI, reverts, batches, or touches the main checkout.
 #
 # Test overrides: GH, GIT, AGENT_QUEUE_DIR, AGENT_QUEUE_WORKTREES, AGENT_QUEUE_NOTIFY, AGENT_QUEUE_LOCK,
-# MERGE_NOW ("<weekday 1-7> <HHMM>"), MERGE_POLL, MERGE_SETTLE, MERGE_TIMEOUT_FLOOR, MERGE_TIMEOUT_DEFAULT, AQ_SSH_INIT.
+# MERGE_NOW ("<weekday 1-7> <HHMM>"), MERGE_POLL, MERGE_SETTLE, MERGE_TIMEOUT_FLOOR, MERGE_TIMEOUT_DEFAULT, AQ_SSH_INIT, AQ_POLICY (default ~/.config/laterq/policy.json, for push_anytime).
 #
 # ponytail: CI on the new head is judged by `gh pr checks` plus a headRefOid == pushed-sha check after a
 # settle delay (the same approach as scripts/merge-loop.sh), not by check-run shas; macOS only (date -v, osascript).
@@ -121,10 +121,13 @@ v=$(view) || stop "cannot read the PR"
 base=$(field .baseRefName); head=$(field .headRefName); oid=$(field .headRefOid)
 [ "$head" != "$base" ] || stop "head branch equals the base branch"
 
+# Repos the policy lists in push_anytime have no hours, whatever their visibility.
+POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"
+anytime() { jq -e --arg r "$1" '(.push_anytime // []) | index($r) != null' "$POLICY" >/dev/null 2>&1; }
 vis=$(gh repo view "$REPO" --json visibility -q .visibility 2>/dev/null) || vis=""
 case "$vis" in
   PRIVATE|INTERNAL) ;;
-  *) [ "$REPO" = owner/public-repo ] || ! hold || stop "held: $REPO is public or unreadable and the push hold is on" ;;
+  *) anytime "$REPO" || ! hold || stop "held: $REPO is public or unreadable and the push hold is on" ;;
 esac
 
 wt=""

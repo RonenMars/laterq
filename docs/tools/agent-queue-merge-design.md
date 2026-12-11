@@ -122,7 +122,7 @@ Every step that fails stops the job, files it under `failed/`, raises a macOS no
 
 1. **Validate, lock, announce.** Check arguments, take the repo lock, load or compute the CI timeout, then send the start alert, a macOS notification naming the repo, PR number and `--from` label, and log a `start` event.
 2. **Read the PR, fresh.** `gh pr view <n> --repo <r> --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeable`, fetched individually (bulk `mergeable` returns `UNKNOWN`). Require `state == OPEN`, not a draft, `author.login == RonenMars`, and `isCrossRepository == false`. Refuse if the head branch equals the base branch.
-3. **Hours rule.** `gh repo view --json visibility`: PRIVATE or INTERNAL, or `owner/public-repo`, has no hours. A public repo, or one whose visibility cannot be read, is held Sun–Thu 09:00–18:29 and the job fails with "held" rather than waiting. Merging and the rebase push both count.
+3. **Hours rule.** `gh repo view --json visibility`: PRIVATE or INTERNAL, or a repo in the policy's `push_anytime` list, has no hours. A public repo, or one whose visibility cannot be read, is held Sun–Thu 09:00–18:29 and the job fails with "held" rather than waiting. Merging and the rebase push both count.
 4. **Find the worktree.** A worktree of the repo under `~/dev/worktrees/<repo>/` whose branch equals `headRefName`. If none exists, fail; the script never creates one and never touches the main checkout. Every git command is `git -C <worktree>`. A dirty tree fails.
 5. **Bring the branch up to date.** If `mergeStateStatus` is `BEHIND` (or the base moved):
    1. `git fetch origin`, then `git rebase origin/<base>`.

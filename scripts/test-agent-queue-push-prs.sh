@@ -5,7 +5,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PUSH=${PUSH:-$HERE/../bin/agent-queue-push-prs}
 G=/opt/homebrew/bin/git
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-export AGENT_QUEUE_DIR=$T/q AQ_ROOT=$T/root AQ_VISIBILITY="PRIVATE o/r" AQ_LOCK_TIMEOUT=1 AGENT_QUEUE_LOCK_POLL=1 AQ_SSH_INIT=
+export AGENT_QUEUE_DIR=$T/q AQ_ROOT=$T/root AQ_VISIBILITY="PRIVATE o/r" AQ_LOCK_TIMEOUT=1 AGENT_QUEUE_LOCK_POLL=1 AQ_SSH_INIT= AQ_POLICY=/nonexistent
 PASS=0 FAIL=0
 check() { if eval "$2"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL: $1"; fi; }
 
@@ -40,6 +40,15 @@ check "--only apply names the slug" 'echo "$out" | grep -q "PUSH r/feat/x"'
 out=$("$PUSH" --apply --worktree "$T/root/r/y")
 check "--worktree pushes that branch" 'remote_has feat/y'
 check "--worktree apply names the slug" 'echo "$out" | grep -q "PUSH r/feat/y"'
+
+# Repos in the policy's push_anytime have no hours; other public repos are held. AQ_NOW is a Tuesday 10:00, inside the hold.
+H=$(date -j -f '%Y-%m-%d %H:%M' '2026-12-08 10:00' +%s)
+$G -C "$T/root/r/x" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m "feat: x2"   # x was pushed above
+echo '{"push_anytime": ["o/anytime"]}' >"$T/anytime.json"
+out=$(AQ_POLICY=$T/anytime.json AQ_NOW=$H AQ_VISIBILITY="PUBLIC o/anytime" "$PUSH" --only r/x 2>&1)
+check "a repo in push_anytime is not held" 'echo "$out" | grep -q "WOULD r/feat/x: .*row GO"'
+out=$(AQ_POLICY=$T/anytime.json AQ_NOW=$H AQ_VISIBILITY="PUBLIC o/r" "$PUSH" --only r/x 2>&1)
+check "a public repo not in push_anytime is held" 'echo "$out" | grep -q "HELD r/feat/x"'
 
 echo "push-prs scope: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

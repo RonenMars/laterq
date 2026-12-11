@@ -18,6 +18,7 @@
 #
 # Takes the repo's queue lock around each push, so it never races a queued merge job.
 # Signing: sources ssh-agent-init.sh so a redate under launchd can sign (override: AQ_SSH_INIT).
+# Policy: AQ_POLICY (default ~/.config/laterq/policy.json), for push_anytime.
 # Test overrides: AQ_NOW (epoch), AQ_VISIBILITY (PRIVATE|PUBLIC), AQ_ROOT (worktree root), AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT.
 # ponytail: stacked branches are skipped, not stacked-PR'd; handle them by hand.
 
@@ -82,6 +83,9 @@ wanted() {
 }
 
 # Per-repo lock shared with the queue's merge jobs (bin/agent-queue-lock).
+# Repos the policy lists in push_anytime have no hours, whatever their visibility.
+POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"
+anytime() { jq -e --arg r "$1" '(.push_anytime // []) | index($r) != null' "$POLICY" >/dev/null 2>&1; }
 LOCK="${AQ_LOCK_BIN:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}"
 lock_repo() {   # owner/name from the origin URL
   local u; u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
@@ -167,7 +171,7 @@ for c in "${cands[@]}"; do
   fi
 
   vis=${AQ_VISIBILITY:-$(cd "$wt" && gh repo view --json visibility,nameWithOwner -q '.visibility + " " + .nameWithOwner' 2>/dev/null || echo UNKNOWN)}
-  if [[ "${vis#* }" == owner/public-repo ]]; then action=GO; else action=$(row "${vis%% *}"); fi
+  if anytime "${vis#* }"; then action=GO; else action=$(row "${vis%% *}"); fi
 
   case "$action" in
     HELD) say "HELD $tag: $n commit(s), public repo in the 09:00–18:29 hold"; continue ;;
