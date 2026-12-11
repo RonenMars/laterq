@@ -82,7 +82,7 @@ wanted() {
 }
 
 # Per-repo lock shared with the queue's merge jobs (bin/agent-queue-lock).
-LOCK="${AQ_LOCK_BIN:-$HOME/dotfiles/bin/agent-queue-lock}"
+LOCK="${AQ_LOCK_BIN:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}"
 lock_repo() {   # owner/name from the origin URL
   local u; u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
   [[ "$u" =~ [:/]([^/:]+)/([^/]+)$ ]] || return 1

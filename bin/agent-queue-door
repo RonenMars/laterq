@@ -10,7 +10,7 @@
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin"
 Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
-POLICY="${AQ_POLICY:-$HOME/dotfiles/config/agent-queue/policy.json}"
+POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"
 NAME=agent-queue-door
 IMAGE=gcr.io/distroless/nodejs24-debian13:nonroot
 PORT=${AQ_DOOR_PORT:-8795}

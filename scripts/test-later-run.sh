@@ -333,7 +333,7 @@ rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/nojq:$T/stub:$PATH" ba
 check "a kind job whose settings cannot be built stops before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
 
 # Tokens: `later --token <name>` is a remote caller; the policy file says what it may queue. No token is a local caller.
-check "the tracked policy file has web-test and only the capped, reviewed remote and chat tokens" 'jq -e ".kinds[\"web-test\"].hosts and (.tokens | keys) == [\"chat\",\"remote\"] and all(.tokens[]; .allow == [\"prompt\"] and .max_budget_usd == 1 and .review != false) and (.tokens.remote.access_client_id | endswith(\".access\")) and (.tokens.chat.access_email | contains(\"@\")) and (.access.aud | length) > 0" "$HERE/../config/agent-queue/policy.json" >/dev/null'
+check "the tracked policy file has web-test and only the capped, reviewed remote and chat tokens" 'jq -e ".kinds[\"web-test\"].hosts and (.tokens | keys) == [\"chat\",\"remote\"] and all(.tokens[]; .allow == [\"prompt\"] and .max_budget_usd == 1 and .review != false) and (.tokens.remote.access_client_id | endswith(\".access\")) and (.tokens.chat.access_email | contains(\"@\")) and (.access.aud | length) > 0" "$HERE/../config/agent-queue/policy.example.json" >/dev/null'
 export AGENT_QUEUE_DIR=$T/tq AQ_BIN=/x/bin; TQ=$T/tq; TL=$T/tq/activity.jsonl
 W=$T/root/r/w
 pol() { jq -n '{kinds: {"web-test": {browser: {name: "jobs-test", deviceId: "dev-1"}, hosts: ["localhost"], tools: ["select_browser", "navigate"]}},
@@ -395,6 +395,14 @@ lc=$("$LATER" --cwd "$W" --depends-on "$(basename "$tj")" --review "local child"
 check "a token can cancel its own job, and --chain skips dependents that are not its own" '"$LATER" cancel "$(basename "$tj")" --chain --token remote >/dev/null && [ -f "$TQ/cancelled/$(basename "$tj")" ] && [ -f "$TQ/cancelled/$(basename "$tc")" ] && [ -f "$lc" ]'
 check "a local cancel still takes any job" '"$LATER" cancel "$(basename "$oj")" >/dev/null && [ -f "$TQ/cancelled/$(basename "$oj")" ]'
 check "--help shows --token" '"$LATER" --help | grep -q -- "--token"'
+
+# Defaults: with AQ_BIN and AQ_POLICY unset, later runs its own bin/ and reads ~/.config/laterq/policy.json.
+mkdir -p "$T/dh/.config/laterq"; DBIN=$(cd "$HERE/../bin" && pwd)
+dj=$(env -u AQ_BIN -u AQ_POLICY HOME="$T/dh" "$LATER" --run push-prs --only r/w --at 21:15 --from codex 2>/dev/null)
+check "the default bin is the checkout's own bin/" 'grep -q "^exec $DBIN/agent-queue-push-prs " "$dj"'
+echo '{"tokens": {"dflt": {"allow": ["prompt"], "max_budget_usd": 1}}}' >"$T/dh/.config/laterq/policy.json"
+dt=$(env -u AQ_BIN -u AQ_POLICY HOME="$T/dh" "$LATER" --token dflt --cwd "$W" --budget 1 "hi" 2>/dev/null)
+check "the default policy is read from ~/.config/laterq" '[ -f "$dt" ] && grep -q "# token: dflt" "$dt"'
 
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

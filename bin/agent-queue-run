@@ -30,7 +30,7 @@ notify() {   # AGENT_QUEUE_NOTIFY overrides the notification command (tests)
   if [[ -n "${AGENT_QUEUE_NOTIFY:-}" ]]; then "$AGENT_QUEUE_NOTIFY" "$1"
   else osascript -e "display notification \"$1\" with title \"Agent queue\"" 2>/dev/null || true; fi
 }
-BIN="${AQ_BIN:-$HOME/dotfiles/bin}"
+BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
 alog() { "$BIN/agent-queue-log" "$@" || true; }   # activity log, best effort
 repo_of() { local k; k=$(sed -n 's/^# repo: //p' "$1" | head -1); echo "$k"; }
 from_of() { sed -n 's/^# from: //p' "$1" | head -1; }

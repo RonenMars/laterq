@@ -38,8 +38,8 @@ TOOLS='Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git ad
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
 RUNS='merge-pr push-prs'   # script registry for --run: name -> bin/agent-queue-<name>
-BIN="${AQ_BIN:-$HOME/dotfiles/bin}"
-POLICY="${AQ_POLICY:-$HOME/dotfiles/config/agent-queue/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
+BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
+POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
 token=
 
 die() { echo "later: $*" >&2; exit 2; }

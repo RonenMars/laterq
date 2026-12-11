@@ -24,7 +24,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
 | `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
-| `config/agent-queue/policy.json` | `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
+| `~/.config/laterq/policy.json` (template: `config/agent-queue/policy.example.json`) | `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
 | `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
 | `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
 | `LaunchAgents/com.ronenmars.agent-queue-intake.plist.tmpl` | Runs `later intake` when a request file lands, and every 60s |
@@ -46,7 +46,7 @@ A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`
 
 A job whose time passed while the Mac slept runs on wake. Jobs run concurrently per key: a job's key is its `# repo: <owner/name>` header, or `_default` without one, so jobs for different repos run at the same time while jobs for one key run one at a time in timestamp order, and at most 3 run at once (`AGENT_QUEUE_CAP` changes that).
 Each running job has `running/<name>.pid`; a job whose pid is dead after a crash or reboot is moved to `failed/` with a notification on the next tick, so one crash cannot block a key.
-The plist sets `AbandonProcessGroup`, which keeps the background jobs alive after the 60-second tick exits; re-render the plist (`scripts/render-templates.sh`) and reload the agent to pick it up.
+The plist sets `AbandonProcessGroup`, which keeps the background jobs alive after the 60-second tick exits; re-run `scripts/install.sh` to pick it up.
 `scripts/test-agent-queue-run.sh` tests this against a throwaway queue directory.
 A long job now delays only later jobs with the same key.
 
@@ -90,7 +90,7 @@ Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs 
 ## Job kinds
 
 Added 2026-12-10. A kind is a third job shape beside the prompt job and the script job: a prompt that gets a fixed set of tools instead of a worktree.
-The kinds live under `kinds` in `config/agent-queue/policy.json` (until step 4 of the later-queue MCP design, `config/agent-queue/kinds.json`); `later --kind <name> "<prompt>"` refuses a name that is not in it and lists the ones that are.
+The kinds live under `kinds` in `~/.config/laterq/policy.json` (until step 4 of the later-queue MCP design, `config/agent-queue/kinds.json`); `later --kind <name> "<prompt>"` refuses a name that is not in it and lists the ones that are.
 One kind exists: `web-test`, a prompt that works in one Chrome browser, on local pages only.
 
 ```bash
@@ -143,7 +143,7 @@ A job that ends without having selected its browser fails, whatever `claude` ret
 
 1. Open a window of the Chrome profile to use; it needs the Claude extension, signed in with the same Claude account. For the no-login limit, add a new profile (`jobs-test`) and sign in to nothing else there.
 2. Ask a Claude Code session to list the connected browsers; the id that appears when the window opens is the one. The same id sits in that profile's `Local Extension Settings` folder, which tells two browsers apart.
-3. Put it in `browser.deviceId`, and the profile's name in `browser.name`, under `kinds` in `config/agent-queue/policy.json` and commit.
+3. Put it in `browser.deviceId`, and the profile's name in `browser.name`, under `kinds` in `~/.config/laterq/policy.json`.
 
 ### Verified and not
 
@@ -173,21 +173,12 @@ Queue it with `later --run push-prs --only <repo>/<slug> [--only ...] [--at HH:M
 
 ## Install
 
-Rendering a plist does not install it (see `docs/tools/launchagents-install-state.md`):
+`scripts/install.sh` copies `config/agent-queue/policy.example.json` to `~/.config/laterq/policy.json` when that file is missing, renders the three plists with this checkout's path, writes them to `~/Library/LaunchAgents` and bootstraps them. Re-run it after moving the checkout.
 
 ```bash
-~/dotfiles/scripts/render-templates.sh
-ln -sf ~/dotfiles/LaunchAgents/com.ronenmars.agent-queue.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.ronenmars.agent-queue.plist
+scripts/install.sh
 launchctl print gui/$UID/com.ronenmars.agent-queue | grep -E 'state|run interval'
-```
-
-The MCP door adds the intake agent and the container:
-
-```bash
-ln -sf ~/dotfiles/LaunchAgents/com.ronenmars.agent-queue-intake.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.ronenmars.agent-queue-intake.plist
-~/dotfiles/bin/agent-queue-door up      # docker; --restart unless-stopped
+bin/agent-queue-door up      # the MCP door: docker, --restart unless-stopped
 ```
 
 ## Verified and not
@@ -240,7 +231,7 @@ Any agent that can enqueue with `later` can list, move and cancel. `--from` is s
 
 Added 2026-12-10 (stage 1, step 4 of the later-queue MCP design). A token names a remote caller: the MCP door (step 5, see MCP door) authenticates a request and `later intake` passes the caller's name to `later --token <name>`. The name is an identity, not a secret, so it may sit in the tracked policy file. A caller with no `--token` is local and keeps every rule above unchanged.
 
-The `tokens` object of `config/agent-queue/policy.json` holds one entry per name. Every `--token` the file does not list is refused. Since step 5 it lists one entry, `remote`: prompt jobs only, a $1 cap, held for review.
+The `tokens` object of `~/.config/laterq/policy.json` holds one entry per name. Every `--token` the file does not list is refused. Since step 5 it lists one entry, `remote`: prompt jobs only, a $1 cap, held for review.
 
 ```json
 "tokens": {
