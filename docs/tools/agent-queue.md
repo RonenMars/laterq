@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file; the MCP door at later.example.com lets a Cloudflare Access service token reach later through later intake."
 ---
 
 # Agent queue
@@ -25,6 +25,9 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
 | `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) or a kind task (`--kind web-test`, see Job kinds); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
 | `config/agent-queue/policy.json` | `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
+| `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
+| `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
+| `LaunchAgents/com.ronenmars.agent-queue-intake.plist.tmpl` | Runs `later intake` when a request file lands, and every 60s |
 | `bin/agent-queue-chrome-gate` | Hook of a kind job: refuses every tool until the job has selected the kind's browser, any other browser, and `navigate` to a host outside the kind's list |
 
 ## A job
@@ -179,6 +182,14 @@ launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.ronenmars.agent-queue.pl
 launchctl print gui/$UID/com.ronenmars.agent-queue | grep -E 'state|run interval'
 ```
 
+The MCP door adds the intake agent and the container:
+
+```bash
+ln -sf ~/dotfiles/LaunchAgents/com.ronenmars.agent-queue-intake.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.ronenmars.agent-queue-intake.plist
+~/dotfiles/bin/agent-queue-door up      # docker; --restart unless-stopped
+```
+
 ## Verified and not
 
 Tested in a throwaway repo with a local bare remote: the runner moves due, failing and future jobs to `done/`, `failed/` and `pending/`; the push script holds a public repo at 10:40, redates three commits at a simulated Wednesday 21:15 (new dates 20:22, 20:43 and 21:10, author equals committer, pushed), keeps the original date for a private repo, and skips stacked and dirty branches.
@@ -227,9 +238,9 @@ Any agent that can enqueue with `later` can list, move and cancel. `--from` is s
 
 ## Tokens
 
-Added 2026-12-10 (stage 1, step 4 of the later-queue MCP design). A token names a remote caller: the MCP door (step 5, not built) will authenticate a request and pass the caller's name to `later --token <name>`. The name is an identity, not a secret, so it may sit in the tracked policy file. A caller with no `--token` is local and keeps every rule above unchanged.
+Added 2026-12-10 (stage 1, step 4 of the later-queue MCP design). A token names a remote caller: the MCP door (step 5, see MCP door) authenticates a request and `later intake` passes the caller's name to `later --token <name>`. The name is an identity, not a secret, so it may sit in the tracked policy file. A caller with no `--token` is local and keeps every rule above unchanged.
 
-The `tokens` object of `config/agent-queue/policy.json` holds one entry per name. It ships empty, so every `--token` is refused until an entry is added.
+The `tokens` object of `config/agent-queue/policy.json` holds one entry per name. Every `--token` the file does not list is refused. Since step 5 it lists one entry, `remote`: prompt jobs only, a $1 cap, held for review.
 
 ```json
 "tokens": {
@@ -240,6 +251,7 @@ The `tokens` object of `config/agent-queue/policy.json` holds one entry per name
 
 - `allow`: the job types the token may queue, by the name `later list` shows as `kind`: `prompt`, `merge-pr`, `push-prs`, or a kind such as `web-test`. A missing or non-list `allow` grants nothing.
 - `max_budget_usd`: the token's cap on `--budget`, at most the global $5; without it the global cap applies. It does not apply to `--run` jobs, which spend no model budget. A cap that is not a number or is above $5 refuses the job.
+- `access_client_id`: the Client ID of the Cloudflare Access service token that is this caller at the MCP door. An ID no entry names, or that two entries share, is refused.
 - `review`: a token's jobs wait in `inbox/` for `/inbox` unless the entry says `review: false` (the boolean). `--review` still holds a job of a `review: false` token.
 
 `later` refuses a token name that is not a plain word (letters, digits, `.`, `_`, `-`), a name the file does not list or lists with a value that is not an object, a job type not in `allow`, and a budget over the cap. A token job carries a `# token: <name>` header line, its `queued` activity event says `token <name>` in `detail`, and `later list` shows the `token` field.
@@ -247,6 +259,44 @@ The `tokens` object of `config/agent-queue/policy.json` holds one entry per name
 `later list` ignores tokens: every caller sees the whole queue, which holds no prompt text. `later move <job> ... --token <name>` and `later cancel <job> ... --token <name>` refuse a job that was not queued with that token, and a token taken out of the file can no longer touch its old jobs. A job's token is read from its header lines only, so a prompt line that reads `# token: ...` claims nothing. `cancel --chain --token <name>` skips dependents that are not the token's, along with their own dependents; those stay queued and `list` flags them `waiting_on_cancelled`. A token's `move` still rewrites the `# depends-on:` line of other callers' dependents, as a local move does, so they follow the job to its new name.
 
 Test override: `AQ_POLICY` points `later` at another policy file (it replaced `AQ_KINDS`).
+
+## MCP door
+
+Added 2026-12-11 (stage 1, step 5 of the later-queue MCP design). A remote Claude Code reaches the queue as an MCP server at `https://later.example.com/mcp`. `later` stays the only producer: the door writes request files, and `later intake` turns them into `later` calls.
+
+```
+client ──CF-Access-Client-Id/Secret──▶ Cloudflare Access (app "later door (MCP)", service-token policy)
+       ──Cf-Access-Jwt-Assertion──▶ tunnel ──▶ 127.0.0.1:8795 door container ──▶ ~/.agent-queue/door/requests/<id>.json
+launchd (WatchPaths) ──▶ later intake ──▶ later ... --token <name> ──▶ responses/<id>.json ──▶ door ──▶ client
+```
+
+- **Edge.** Access refuses a request without a valid service token with 401 before it reaches the Mac. The app's only policy is a Service Auth (`non_identity`) rule naming the `later-remote` token, so no person can sign in.
+- **Door** (`bin/agent-queue-door.mjs`, Node stdlib only). Serves `POST /mcp` only (other paths 404, other methods 405, no event stream), JSON responses, bodies up to 256 KB. Every request needs a `Cf-Access-Jwt-Assertion` that is RS256, signed by a key in the team's JWKS (`<team>/cdn-cgi/access/certs`, refetched at most once a minute), with the team as `iss`, the app's AUD in `aud`, an unexpired numeric `exp`, and a `common_name` (the service token's Client ID); anything else gets 401. A door started without `AQ_TEAM_DOMAIN` and `AQ_AUD` refuses everything. Tools: `queue_job` (prompt up to 16 KB, optional `cwd`, `kind`, `at`, `depends_on`, `budget`, `review`, `from`), `list_jobs` (optional `pile`), `show_job`, `move_job`, `cancel_job`. `list_jobs` and `show_job` read `snapshot.json`; the others wait up to 20 s for intake's answer.
+- **Container** (`bin/agent-queue-door up`). `gcr.io/distroless/nodejs24-debian13:nonroot` (no shell), read-only root, all capabilities dropped, `no-new-privileges`, 128 MB, 64 pids, published on `127.0.0.1:8795` only. It mounts the script read-only and `~/.agent-queue/door` as `/queue`, and sees nothing else: no queue piles, no policy, no credentials.
+- **Intake** (`later intake`, launchd on `WatchPaths` plus every 60s). Claims each request, verifies the JWT again with the team and AUD from the policy's `access` section (a door that was broken into cannot choose a token), maps `common_name` to exactly one `tokens` entry by `access_client_id`, and runs `later` with that `--token` last, so a field cannot swap it. Arguments must be strings or booleans; the prompt goes after `--`. A queue request without `budget` gets the token's cap when it is under the $2 default. The answer is `{ok, job, pile}` or `{ok: false, error}` with later's own refusal; a refusal is logged as a `door-refused` activity event. Intake also deletes answers older than a day and rewrites `snapshot.json` (the `later list` output, no prompt text).
+
+The policy's `access` section:
+
+```json
+"access": { "team_domain": "https://your-team.cloudflareaccess.com", "aud": "<the Access app's AUD tag>" }
+```
+
+### The service token
+
+`later-remote` (Cloudflare Access service token, one-year duration, expires 2027-12-11). Its Client ID and Client Secret are in 1Password, a vault of your choosing, item "later door: Cloudflare Access service token (remote)". The secret was piped from the Cloudflare API straight into that item and has never been printed. Creating a service token needs `Access: Service Tokens: Edit` on the API token; `CF_API_TOKEN v2` got it on 2026-12-11.
+
+A remote Claude Code adds the server with the two headers:
+
+```bash
+claude mcp add --transport http later https://later.example.com/mcp \
+  --header "CF-Access-Client-Id: <Client ID>" --header "CF-Access-Client-Secret: <Client Secret>"
+```
+
+A new caller is a new service token, a new `tokens` entry with its `access_client_id`, and the token added to the Access app's policy. To shut the door: `bin/agent-queue-door down`, or revoke the service token in Zero Trust.
+
+### Verified and not
+
+`scripts/test-agent-queue-door.sh` (69 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal.
 
 ## Activity log and daily report
 

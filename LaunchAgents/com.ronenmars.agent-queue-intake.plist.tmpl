@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ronenmars.agent-queue-intake</string>
+
+    <!-- Answers the MCP door's requests (docs/tools/agent-queue.md, "MCP door"). -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/dotfiles/bin/later</string>
+        <string>intake</string>
+    </array>
+
+    <!-- Run as soon as the door drops a request, and every minute so snapshot.json follows the runner. -->
+    <key>WatchPaths</key>
+    <array>
+        <string>__HOME__/.agent-queue/door/requests</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>60</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.cache/agent-queue-intake.launchd.err</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- later re-checks each request's Access token with node, from ~/.local/bin. -->
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>

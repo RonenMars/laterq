@@ -234,7 +234,86 @@ cmd_cancel() {
   done
 }
 
+door_refuse() { alog door-refused --detail "$1"; jq -nc --arg e "$1" '{ok: false, error: $e}'; }
+
+# One request from the MCP door, turned into a later command run as the caller's token; prints the answer as JSON.
+# The door checked the Access JWT already; it is checked again here, so a door that was broken into cannot pick a
+# token. A caller that does not map to exactly one policy token is refused: a remote request never runs as a local one.
+intake_one() {
+  local f=$1 self team aud jwt cn tname op job v k e out rc path pile argv=() errf
+  self=$(cd "$(dirname "$0")" && pwd)
+  # No access section: empty team and audience, which verify refuses.
+  team=$(jq -r '.access.team_domain // empty' "$POLICY" 2>/dev/null)
+  aud=$(jq -r '.access.aud // empty' "$POLICY" 2>/dev/null)
+  jwt=$(jq -er '.jwt | strings' "$f" 2>/dev/null) || { door_refuse "request has no token"; return; }
+  errf=$(mktemp)
+  cn=$(printf '%s' "$jwt" | AQ_TEAM_DOMAIN=$team AQ_AUD=$aud node "$self/agent-queue-door.mjs" verify 2>"$errf") ||
+    { door_refuse "token refused: $(head -1 "$errf")"; rm -f "$errf"; return; }
+  tname=$(jq -r --arg c "$cn" '[.tokens | to_entries[] | select((.value | type) == "object" and .value.access_client_id == $c) | .key]
+    | if length == 1 then .[0] else empty end' "$POLICY" 2>/dev/null)
+  [[ -n "$tname" ]] || { door_refuse "no single policy token for Client ID $cn"; rm -f "$errf"; return; }
+  jq -e '.args | type == "object" and all(.[]; type == "string" or type == "boolean")' "$f" >/dev/null 2>&1 ||
+    { door_refuse "token $tname: arguments must be strings"; rm -f "$errf"; return; }
+  op=$(jq -r '.op | strings' "$f")
+  arg() { jq -er --arg k "$1" '.args[$k] | strings' "$f" 2>/dev/null; }
+  case "$op" in
+    queue)
+      # Only these fields become options, each value one argv word; --token comes last and the prompt after --.
+      for k in at:--at cwd:--cwd kind:--kind depends_on:--depends-on; do
+        v=$(arg "${k%%:*}") && argv+=("${k#*:}" "$v")
+      done
+      # No budget asked for: the token's cap when it is below the default of 2 (the queue option loop's), so a capped caller need not name one.
+      v=$(arg budget) || v=$(jq -r --arg t "$tname" --argjson d 2 '.tokens[$t].max_budget_usd | numbers | select(. < $d)' "$POLICY")
+      [[ -z "$v" ]] || argv+=(--budget "$v")
+      v=$(arg from) || v=door
+      argv+=(--from "$v")
+      jq -e '.args.review == true' "$f" >/dev/null && argv+=(--review)
+      argv+=(--token "$tname" -- "$(arg prompt)")
+      ;;
+    move|cancel)
+      # later move/cancel validate the name themselves.
+      job=$(arg job) || { door_refuse "token $tname: $op needs a job name"; rm -f "$errf"; return; }
+      argv=("$op" "$job")
+      if [[ $op == move ]]; then argv+=(--at "$(arg at)"); fi
+      if [[ $op == cancel ]] && jq -e '.args.chain == true' "$f" >/dev/null; then argv+=(--chain); fi
+      argv+=(--token "$tname")
+      ;;
+    *) door_refuse "token $tname: unknown op"; rm -f "$errf"; return ;;
+  esac
+  out=$("$self/${0##*/}" "${argv[@]}" 2>"$errf" </dev/null); rc=$?
+  if [[ $rc -eq 0 ]]; then
+    path=$(printf '%s\n' "$out" | tail -1); pile=${path%/*}
+    jq -nc --arg job "${path##*/}" --arg pile "${pile##*/}" '{ok: true, job: $job, pile: $pile}'
+  else
+    e=$(grep '^later: ' "$errf" | tail -1)
+    door_refuse "token $tname: ${e#later: }"
+  fi
+  rm -f "$errf"
+}
+
+# Answer every request the door dropped in door/requests/, then rewrite door/snapshot.json, which list and show read.
+# Run by launchd when a request lands, and every minute so the snapshot follows the runner.
+cmd_intake() {
+  local D="$Q/door" f id c t
+  mkdir -p "$D/requests" "$D/responses"
+  for f in "$D/requests"/*.json; do
+    [[ -e "$f" ]] || continue
+    id=${f##*/}; id=${id%.json}
+    c="$D/requests/.claim.$id"
+    mv "$f" "$c" 2>/dev/null || continue   # another intake took it
+    if [[ "$id" =~ ^[a-f0-9]{32}$ ]]; then
+      t="$D/responses/.$id.tmp"
+      intake_one "$c" >"$t" && mv "$t" "$D/responses/$id.json"
+    fi
+    rm -f "$c"
+  done
+  find "$D/responses" -name '*.json' -mtime +1 -delete 2>/dev/null   # answers a door gave up waiting for
+  t=$(mktemp "$D/.snapshot.XXXXXX") &&
+    cmd_list | jq -sc --arg at "$(date +%Y-%m-%dT%H:%M:%S)" '{generated_at: $at, jobs: .}' >"$t" && chmod 644 "$t" && mv "$t" "$D/snapshot.json"
+}
+
 case "${1:-}" in
+  intake) shift; [[ $# -eq 0 ]] || die "intake takes no arguments"; cmd_intake; exit 0 ;;
   list) shift; cmd_list "$@"; exit 0 ;;
   move) shift; cmd_move "$@"; exit 0 ;;
   cancel) shift; cmd_cancel "$@"; exit 0 ;;

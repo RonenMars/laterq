@@ -20,5 +20,15 @@
       ]
     }
   },
-  "tokens": {}
+  "tokens": {
+    "remote": {
+      "allow": ["prompt"],
+      "max_budget_usd": 1,
+      "access_client_id": "CLIENT_ID.access"
+    }
+  },
+  "access": {
+    "team_domain": "https://your-team.cloudflareaccess.com",
+    "aud": "YOUR_ACCESS_AUD"
+  }
 }

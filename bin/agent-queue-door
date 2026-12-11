@@ -1,0 +1,34 @@
+#!/bin/bash
+# agent-queue-door — start or stop the MCP door's container (bin/agent-queue-door.mjs serve).
+#
+#   agent-queue-door up     (re)create the container, listening on 127.0.0.1:8795 for the Cloudflare Tunnel
+#   agent-queue-door down   remove it
+#
+# The container gets the script read-only and one writable mount, ~/.agent-queue/door (requests, responses,
+# snapshot.json): no shell, no queue, no policy, no secrets. The Access team domain and audience come from
+# policy.json's access section. `later intake` (launchd) answers what the door writes. docs/tools/agent-queue.md.
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin"
+Q="${AGENT_QUEUE_DIR:-$HOME/.agent-queue}"
+POLICY="${AQ_POLICY:-$HOME/dotfiles/config/agent-queue/policy.json}"
+NAME=agent-queue-door
+IMAGE=gcr.io/distroless/nodejs24-debian13:nonroot
+PORT=${AQ_DOOR_PORT:-8795}
+SCRIPT="$(cd "$(dirname "$0")" && pwd)/agent-queue-door.mjs"
+
+case "${1:-}" in
+  up)
+    team=$(jq -er '.access.team_domain | strings' "$POLICY") && aud=$(jq -er '.access.aud | strings' "$POLICY") ||
+      { echo "agent-queue-door: policy.json has no access.team_domain and access.aud" >&2; exit 2; }
+    mkdir -p "$Q/door/requests" "$Q/door/responses"
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker run -d --name "$NAME" --restart unless-stopped \
+      --read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m --pids-limit 64 \
+      -p "127.0.0.1:$PORT:8790" \
+      -v "$SCRIPT:/door/agent-queue-door.mjs:ro" -v "$Q/door:/queue" \
+      -e AQ_DOOR_HOST=0.0.0.0 -e AQ_TEAM_DOMAIN="$team" -e AQ_AUD="$aud" \
+      "$IMAGE" /door/agent-queue-door.mjs serve
+    ;;
+  down) docker rm -f "$NAME" ;;
+  *) echo "usage: agent-queue-door up|down" >&2; exit 2 ;;
+esac
