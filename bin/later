@@ -6,6 +6,7 @@
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run fork-pr (--only <repo>/<slug> | --worktree <path>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
+#   later --run <git action> ... (see bin/agent-queue-git: commit amend revert cherry-pick sync branch tag close-pr delete-branch)
 #   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
 #   later list [--pile pending|inbox|running|done|failed]
@@ -41,7 +42,8 @@ ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
-RUNS='merge-pr push-prs fork-pr deploy'   # script registry for --run: name -> bin/agent-queue-<name>
+GIT_RUNS='commit amend revert cherry-pick sync branch tag close-pr delete-branch'   # --run names that are bin/agent-queue-git actions
+RUNS="merge-pr push-prs fork-pr deploy $GIT_RUNS"   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
 POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
 token=
@@ -269,8 +271,8 @@ intake_one() {
     queue)
       # Only these fields become options, each value one argv word; --token comes last and the prompt after --.
       # The git scripts only, never a deploy; the token's allow list and review flag still decide, as for any job.
-      v=$(arg run) && [[ ! "$v" =~ ^(push-prs|fork-pr|merge-pr)$ ]] && { door_refuse "token $tname: the door queues no script but push-prs, fork-pr and merge-pr"; return; }
-      for k in at:--at cwd:--cwd kind:--kind depends_on:--depends-on run:--run only:--only repo:--repo pr:--pr branch:--branch; do
+      v=$(arg run) && [[ "$v" == *" "* || " push-prs fork-pr merge-pr $GIT_RUNS " != *" $v "* ]] && { door_refuse "token $tname: the door queues no script but the git ones"; return; }
+      for k in at:--at cwd:--cwd kind:--kind depends_on:--depends-on run:--run only:--only repo:--repo pr:--pr branch:--branch commit:--commit tag:--tag message:--message; do
         v=$(arg "${k%%:*}") && argv+=("${k#*:}" "$v")
       done
       # No budget asked for: the token's cap when it is below the default of 2 (the queue option loop's), so a capped caller need not name one.
@@ -338,7 +340,7 @@ github_repo_of() {
 }
 
 at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=; kind=; deploy=
-onlys=(); wts=()
+onlys=(); wts=(); commit=; tag=; message=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -355,6 +357,9 @@ while [[ $# -gt 0 ]]; do
     --repo) repo=${2:-}; shift 2 ;;
     --pr) pr=${2:-}; shift 2 ;;
     --branch) branch=${2:-}; shift 2 ;;
+    --commit) commit=${2:-}; shift 2 ;;
+    --tag) tag=${2:-}; shift 2 ;;
+    --message) message=${2:-}; shift 2 ;;
     --only) onlys+=("${2:-}"); shift 2 ;;
     --worktree) wts+=("${2:-}"); shift 2 ;;
     --) shift; break ;;
@@ -364,6 +369,8 @@ while [[ $# -gt 0 ]]; do
 done
 prompt="$*"
 if [[ -n "$deploy" ]]; then [[ -z "$run" || "$run" == deploy ]] || die "--deploy does not go with --run $run"; run=deploy; fi
+
+[[ -z "$commit$tag$message" || " $GIT_RUNS " == *" $run "* ]] || die "--commit --tag --message only go with a git action"
 
 if [[ -n "$kind" ]]; then
   [[ -z "$run$cwd$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "--kind takes a prompt only: no --cwd, no --run and none of its options"
@@ -409,6 +416,21 @@ elif [[ -n "$run" ]]; then
       jq -e '.cmd | arrays | length > 0 and all(.[]; type == "string")' <<<"$d" >/dev/null || die "deploy $deploy: cmd must be a non-empty list of words"
       dest=inbox   # every deploy needs the owner's yes
       ;;
+    *)
+      [[ ${#wts[@]} -eq 0 ]] || die "$run takes --only, not --worktree"
+      case "$run" in
+        close-pr | delete-branch) [[ ${#onlys[@]} -eq 0 ]] || die "$run takes --repo, not --only" ;;
+        *) [[ ${#onlys[@]} -eq 1 && -z "$repo$pr" ]] || die "$run needs exactly one --only, and no --repo or --pr" ;;
+      esac
+      gargs=("$run")
+      [[ ${#onlys[@]} -eq 0 ]] || gargs+=(--only "${onlys[0]}")
+      [[ -z "$repo" ]] || gargs+=(--repo "$repo")
+      [[ -z "$pr" ]] || gargs+=(--pr "$pr")
+      [[ -z "$branch" ]] || gargs+=(--branch "$branch")
+      [[ -z "$commit" ]] || gargs+=(--commit "$commit")
+      [[ -z "$tag" ]] || gargs+=(--tag "$tag")
+      [[ -z "$message" ]] || gargs+=(--message "$message")
+      ;;
   esac
 else
   [[ -z "$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "--repo --pr --branch --only --worktree only go with --run"
@@ -440,6 +462,8 @@ elif [[ -z "$run" ]]; then
   [[ "$dir" == "$root"/* && "$dir" != *$'\n'* ]] || die "--cwd must be inside $root"
   # the path goes into the job's Read() and Edit() rules, so no character that could end a rule and start another
   [[ "$dir" =~ ^[A-Za-z0-9._/@+-]+$ ]] || die "--cwd path may hold only letters, digits and ._/@+-"
+elif [[ " $GIT_RUNS " == *" $run "* ]]; then
+  [[ -n "$repo" || "$run" == branch ]] || repo=$(github_repo_of "$ROOT/${onlys[0]}") || repo=
 elif [[ "$run" == push-prs || "$run" == fork-pr ]]; then
   wts_canon=(); origins=()
   if [[ ${#onlys[@]} -gt 0 ]]; then
@@ -473,6 +497,9 @@ if [[ -n "$run" ]]; then
   case "$run" in
     merge-pr) prompt="$run $repo ${pr:-$branch}" ;;
     deploy) prompt="deploy $deploy"; repo=$(github_repo_of "$ddir") || repo= ;;
+    commit | amend | revert | cherry-pick | sync | branch | tag) prompt="$run ${onlys[0]}" ;;
+    close-pr) prompt="$run $repo $pr" ;;
+    delete-branch) prompt="$run $repo $branch" ;;
     push-prs|fork-pr)
       prompt=$run
       [[ ${#onlys[@]} -gt 0 ]] && prompt="$prompt ${onlys[*]}"
@@ -502,6 +529,7 @@ if [[ -n "$run" ]]; then
       body=(exec "$BIN/agent-queue-deploy" --name "$deploy" --dir "$ddir" --from "$from" --)
       while IFS= read -r -d "" w; do body+=("$w"); done < <(jq -j '.cmd[] | ., "\u0000"' <<<"$d")
       ;;
+    *) body=(exec "$BIN/agent-queue-git" "${gargs[@]}" --from "$from") ;;
   esac
   tmp=$(mktemp "$Q/$dest/.tmp.XXXXXX")
   {

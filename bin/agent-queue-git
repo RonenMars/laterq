@@ -1,0 +1,187 @@
+#!/bin/bash
+# agent-queue-git — the single git actions of the queue. None of them removes work that exists nowhere else.
+#
+#   agent-queue-git commit        --only <repo>/<slug> --message <conventional title and body>
+#   agent-queue-git amend         --only <repo>/<slug> [--message <text>]      only a commit that is on no remote
+#   agent-queue-git revert        --only <repo>/<slug> --commit <sha>
+#   agent-queue-git cherry-pick   --only <repo>/<slug> --commit <sha>
+#   agent-queue-git sync          --only <repo>/<slug>    fetch, fast-forward main, rebase unpushed commits on it
+#   agent-queue-git branch        --only <repo>/<slug> --branch <name>         new branch and worktree from main
+#   agent-queue-git tag           --only <repo>/<slug> --tag <name>            tag a pushed HEAD and push the tag
+#   agent-queue-git close-pr      --repo <owner/name> --pr <n>                 your own PR; its branch stays
+#   agent-queue-git delete-branch --repo <owner/name> --branch <name>          only if its tip is in a merged or closed PR
+#
+# Queued with `later --run <action>`. commit and amend take what is staged, else every tracked change; never an
+# untracked file. A conflict aborts and changes nothing. tag, close-pr and delete-branch keep the push hours.
+# Test overrides: GH, AQ_ROOT, AQ_MAIN_ROOT, AQ_REMOTE_BASE, AQ_VISIBILITY, AQ_NOW, AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT, AQ_POLICY.
+
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+GH=${GH:-gh}
+ROOT=${AQ_ROOT:-$HOME/dev/worktrees}
+POLICY=${AQ_POLICY:-$HOME/.config/laterq/policy.json}
+LOCK=${AQ_LOCK_BIN:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}
+
+usage() { echo "agent-queue-git: $*" >&2; exit 2; }
+stop() { echo "STOP: $*"; exit 1; }
+alog() { "${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}/agent-queue-log" "$@" ${FROM:+--from "$FROM"} || true; }
+
+ACTION=${1:-}; shift
+ONLY="" REPO="" PR="" BRANCH="" COMMIT="" TAG="" MESSAGE="" FROM=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --only) ONLY=${2:-} ;;
+    --repo) REPO=${2:-} ;;
+    --pr) PR=${2:-} ;;
+    --branch) BRANCH=${2:-} ;;
+    --commit) COMMIT=${2:-} ;;
+    --tag) TAG=${2:-} ;;
+    --message) MESSAGE=${2:-} ;;
+    --from) FROM=${2:-} ;;
+    *) usage "unknown argument $1" ;;
+  esac
+  shift 2 || usage "an option is missing its value"
+done
+
+name='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+ref() { [[ "$1" != -* && "$1" =~ ^[A-Za-z0-9._/-]+$ ]] && git check-ref-format "refs/heads/$1"; }
+title='^(feat|fix|refactor|test|docs|chore|perf|build|ci|style|revert)(\([^)]*\))?!?: [^ ].*$'
+good_message() { local first=${MESSAGE%%$'\n'*}; [[ "$first" =~ $title && "$first" != *. ]] || usage "--message must start with a conventional commit title"; }
+
+case $ACTION in
+  commit | amend | revert | cherry-pick | sync | branch | tag)
+    [[ "$ONLY" =~ $name && "/$ONLY/" != */./* && "/$ONLY/" != */../* ]] || usage "--only must be <repo>/<slug>" ;;
+  close-pr | delete-branch) [[ "$REPO" =~ $name ]] || usage "--repo must be <owner/name>" ;;
+  *) usage "no action '$ACTION'" ;;
+esac
+case $ACTION in
+  commit) good_message ;;
+  amend) [[ -z "$MESSAGE" ]] || good_message ;;
+  revert | cherry-pick) [[ "$COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || usage "--commit must be a commit sha" ;;
+  branch | delete-branch) ref "$BRANCH" || usage "--branch must be a git branch name" ;;
+  tag) ref "$TAG" || usage "--tag must be a tag name" ;;
+  close-pr) [[ "$PR" =~ ^[0-9]+$ ]] || usage "--pr must be a number" ;;
+esac
+
+init=${AQ_SSH_INIT-$HOME/dotfiles/shell/ssh-agent-init.sh}
+[[ -n "$init" && -f "$init" ]] && . "$init"
+
+# stop unless a push to owner/name may go out now: private repos and push_anytime always, else not Sun–Thu 09:00–18:29.
+open_hours() {
+  local vis now dow hm
+  vis=${AQ_VISIBILITY:-$("$GH" repo view "$1" --json visibility -q .visibility 2>/dev/null || echo UNKNOWN)}
+  case $vis in PRIVATE | INTERNAL) return ;; esac
+  jq -e --arg r "$1" '(.push_anytime // []) | index($r) != null' "$POLICY" >/dev/null 2>&1 && return
+  now=${AQ_NOW:-$(date +%s)}; dow=$(date -r "$now" +%u); hm=$((10#$(date -r "$now" +%H%M)))
+  [[ $dow -eq 5 || $dow -eq 6 || $hm -lt 900 || $hm -ge 1830 ]] || stop "held: $1 is public or unreadable and the push hold is on"
+}
+repo_of() { local u; u=$(git -C "$1" remote get-url origin 2>/dev/null) && [[ "$u" =~ [:/]([^/:]+)/([^/]+)$ ]] && echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"; }
+take_lock() {
+  "$LOCK" take "$1" --pid $$ --job "$ACTION" --timeout "${AQ_LOCK_TIMEOUT:-300}" >/dev/null || stop "the lock for $1 is held by another job"
+  trap '"$LOCK" release "'"$1"'" --pid $$ >/dev/null' EXIT
+}
+done_() { echo "OK $ACTION: $1"; alog "$ACTION" --job "$ACTION" --repo "${REPO:-$ONLY}" --detail "$1"; exit 0; }
+
+case $ACTION in
+  close-pr)
+    open_hours "$REPO"
+    take_lock "$REPO"
+    me=$("$GH" api user -q .login) && [[ -n "$me" ]] || stop "cannot tell your GitHub login"
+    info=$("$GH" pr view "$PR" --repo "$REPO" --json author,state -q '.author.login + " " + .state') || stop "cannot read PR $PR"
+    [[ "$info" == "$me OPEN" ]] || stop "PR $PR is not an open PR of yours ($info)"
+    "$GH" pr close "$PR" --repo "$REPO" || stop "gh pr close failed"
+    done_ "closed $REPO#$PR" ;;
+  delete-branch)
+    open_hours "$REPO"
+    take_lock "$REPO"
+    url="${AQ_REMOTE_BASE:-git@github.com:}$REPO.git"
+    tip=$(git ls-remote "$url" "refs/heads/$BRANCH" | awk -v r="refs/heads/$BRANCH" '$2 == r { print $1 }')
+    [[ -n "$tip" ]] || stop "$REPO has no branch $BRANCH"
+    def=$(git ls-remote --symref "$url" HEAD | awk '$1 == "ref:" { print $2 }')
+    [[ -n "$def" && "$def" != "refs/heads/$BRANCH" && "$BRANCH" != main && "$BRANCH" != master ]] || stop "$BRANCH is, or may be, the default branch"
+    prs=$("$GH" pr list --repo "$REPO" --head "$BRANCH" --state all --limit 100 --json headRefOid,state,isCrossRepository) || stop "cannot list the PRs of $BRANCH"
+    jq -e 'any(.[]; .state == "OPEN" and (.isCrossRepository | not)) | not' <<<"$prs" >/dev/null || stop "$BRANCH has an open PR"
+    jq -e --arg t "$tip" 'any(.[]; (.state == "MERGED" or .state == "CLOSED") and (.isCrossRepository | not) and .headRefOid == $t)' <<<"$prs" >/dev/null ||
+      stop "the tip $tip of $BRANCH is not the head of a merged or closed PR"
+    based=$("$GH" pr list --repo "$REPO" --base "$BRANCH" --state open --json number -q length) && [[ "$based" == 0 ]] ||
+      stop "$BRANCH is, or may be, the base of an open PR"
+    tmp=$(mktemp -d); git init -q "$tmp"
+    # The lease makes the delete fail if the branch moved after the checks.
+    git -C "$tmp" push -q --force-with-lease="refs/heads/$BRANCH:$tip" "$url" ":refs/heads/$BRANCH"; rc=$?
+    rm -rf "$tmp"
+    [[ $rc -eq 0 ]] || stop "the delete was rejected"
+    done_ "deleted $REPO branch $BRANCH, was $tip" ;;
+esac
+
+if [[ $ACTION == branch ]]; then
+  repo=${ONLY%%/*}; src=""
+  for w in "$ROOT/$repo"/*/; do [[ -e "$w.git" ]] && { src=${w%/}; break; }; done
+  src=${src:-${AQ_MAIN_ROOT:-$HOME/dev}/$repo}
+  git -C "$src" rev-parse --git-dir >/dev/null 2>&1 || stop "found no checkout of $repo"
+  take_lock "$(repo_of "$src" || echo "local/$repo")"
+  git -C "$src" fetch -q origin || stop "fetch failed"
+  def=$(git -C "$src" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+  git -C "$src" worktree add -q --no-track -b "$BRANCH" "$ROOT/$ONLY" "$def" || stop "could not create branch $BRANCH (does it exist?)"
+  done_ "$ONLY on $BRANCH from $def"
+fi
+
+root=$(cd "$ROOT" 2>/dev/null && pwd -P) || stop "$ROOT does not exist"
+wt=$(cd "$ROOT/$ONLY" 2>/dev/null && pwd -P) && [[ -e "$wt/.git" && "$wt" == "$root"/* ]] || stop "$ONLY is not a worktree under $ROOT"
+g() { git -C "$wt" "$@"; }
+repo=$(repo_of "$wt") || stop "cannot tell the repo of $ONLY"
+br=$(g symbolic-ref --short -q HEAD) || stop "$ONLY has a detached HEAD"
+def=$(g symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+[[ "$br" != main && "$br" != master && "$br" != "${def#origin/}" ]] || stop "$ONLY is on $br"
+take_lock "$repo"
+clean() { [[ -z "$(g status --porcelain --untracked-files=no)" ]] || stop "$ONLY is dirty"; }
+on_a_remote() { [[ -n "$(g branch -r --contains "$1")" ]]; }
+stage() { g diff --cached --quiet && { g add -u || stop "could not stage"; }; }
+
+case $ACTION in
+  commit)
+    stage
+    ! g diff --cached --quiet || stop "nothing to commit"
+    g commit -q -m "$MESSAGE" || stop "git commit failed"
+    done_ "$(g log -1 --format='%h %s')" ;;
+  amend)
+    g fetch -q origin || stop "fetch failed"
+    on_a_remote HEAD && stop "HEAD is already on a remote; amending it would need a force push"
+    stage
+    if g diff --cached --quiet && [[ -z "$MESSAGE" ]]; then stop "nothing to amend"; fi
+    if [[ -n "$MESSAGE" ]]; then g commit -q --amend -m "$MESSAGE"; else g commit -q --amend --no-edit; fi || stop "git commit failed"
+    done_ "$(g log -1 --format='%h %s')" ;;
+  revert)
+    clean
+    subject=$(g log -1 --format=%s "$COMMIT") || stop "no commit $COMMIT"
+    full=$(g rev-parse "$COMMIT^{commit}")
+    g revert --no-commit "$COMMIT" && g commit -q -m "revert: $subject" -m "This reverts commit $full." ||
+      { g revert --abort 2>/dev/null || g reset -q --merge; stop "revert of $COMMIT failed, nothing changed"; }
+    done_ "$(g log -1 --format='%h %s')" ;;
+  cherry-pick)
+    clean
+    g cherry-pick "$COMMIT" >/dev/null || { g cherry-pick --abort 2>/dev/null; stop "cherry-pick of $COMMIT failed, nothing changed"; }
+    done_ "$(g log -1 --format='%h %s')" ;;
+  sync)
+    clean
+    g fetch -q origin || stop "fetch failed"
+    main=${def#origin/}
+    holder=$(g worktree list --porcelain | awk -v b="branch refs/heads/$main" '/^worktree / { w = substr($0, 10) } $0 == b { print w }')
+    if [[ -n "$holder" ]]; then
+      [[ -z "$(git -C "$holder" status --porcelain --untracked-files=no)" ]] && git -C "$holder" merge -q --ff-only "$def" || echo "note: $main not fast-forwarded"
+    else
+      g fetch -q origin "$main:$main" || echo "note: $main not fast-forwarded"
+    fi
+    g merge-base --is-ancestor "$def" HEAD && done_ "$br already has $def"
+    [[ $(g rev-list --count "$def..HEAD") -eq $(g rev-list --count "$def..HEAD" --not --remotes) ]] ||
+      stop "$br has pushed commits; rebasing them would need a force push (merge-pr rebases at merge time)"
+    g rebase -q "$def" >/dev/null || { g rebase --abort; stop "conflict rebasing $br on $def, nothing changed"; }
+    done_ "$br rebased on $def" ;;
+  tag)
+    g fetch -q origin || stop "fetch failed"
+    on_a_remote HEAD || stop "HEAD is on no remote yet; push it first"
+    open_hours "$repo"
+    g tag -a "$TAG" -m "$TAG" || stop "git tag failed (does $TAG exist?)"
+    g push -q origin "refs/tags/$TAG" || { g tag -d "$TAG" >/dev/null; stop "the tag push was rejected"; }
+    done_ "$TAG on $(g rev-parse --short HEAD)" ;;
+esac
