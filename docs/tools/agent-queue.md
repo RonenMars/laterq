@@ -257,17 +257,19 @@ Through the MCP door it needs a token that allows `fork-pr` (see MCP door, Git s
 | `draft-pr`, `ready-pr` | `--repo --pr` | Marks your open PR a draft, or ready for review |
 | `reopen-pr` | `--repo --pr` | Reopens your closed PR |
 | `rerun-ci` | `--repo --pr` | Reruns the failed `pull_request` workflow runs of your open PR's head, never a push or deploy workflow |
-| `status` | `[--only]` | Read only: worktrees with unpushed or uncommitted work, as of the last fetch, and your open PRs with their CI |
+| `status` | `[--only]` | Read only: worktrees with unpushed or uncommitted work, as of the last fetch, and your open PRs with their CI, logged and emailed to you |
 
 `--only` is `<repo>/<slug>` under `~/dev/worktrees`; `commit`, `amend`, `revert`, `cherry-pick` and `sync` refuse a branch that is `main`, `master` or the default.
 Nothing here removes work that exists nowhere else: there is no force push, reset, worktree removal or local branch or tag deletion.
 A conflict aborts and leaves the worktree as it was, and `sync`, `revert` and `cherry-pick` refuse a dirty one.
 `delete-branch` also refuses the default branch and a branch that an open PR uses as head or base, and its delete fails if the branch moved after the checks; the job log names the old tip.
 `tag`, `delete-branch`, `rerun-ci` and every `-pr` action keep the push hours.
-The `status` report is the job's log on the Mac (`~/.agent-queue/logs/`); the door does not serve logs.
+The `status` report is written to the job's log on the Mac (`~/.agent-queue/logs/`), which the door does not serve, and mailed to you through `agent-queue-report --send`.
+The mail links each PR without its title.
+Repos whose owner is in the policy's `status_mail_skip` stay in the log only, and the mail says how many were left out; an unreadable policy mails nothing.
 A token needs the action's name in `allow`.
 
-`scripts/test-agent-queue-git.sh` (63 checks) runs them against local bare repos and a fake `gh`. Not verified against GitHub.
+`scripts/test-agent-queue-git.sh` (67 checks) runs them against local bare repos and a fake `gh`. Not verified against GitHub.
 
 ## Install
 
@@ -427,4 +429,5 @@ It builds one sentence per finished job and push since `reports/last`, then has 
 No finished job, no email.
 If the send fails it saves `reports/<date>_<HHMM>.md`, raises a notification and keeps `reports/last`, so the next report covers the same jobs.
 The recipient is `AQ_REPORT_TO`, else the global git email.
+`--send <subject>` mails stdin the same way and leaves `reports/last` alone; `agent-queue-git status` uses it.
 Tests: `scripts/test-agent-queue-log.sh`, `scripts/test-agent-queue-report.sh`.

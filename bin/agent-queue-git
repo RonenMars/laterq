@@ -13,12 +13,13 @@
 #   agent-queue-git edit-pr       --repo <owner/name> --pr <n> --message <conventional title and body>
 #   agent-queue-git comment-pr    --repo <owner/name> --pr <n> --message <text>   your PR in your repo
 #   agent-queue-git draft-pr | ready-pr | reopen-pr | rerun-ci --repo <owner/name> --pr <n>
-#   agent-queue-git status        [--only <repo>/<slug>]  read only: unpushed, uncommitted, your open PRs and their CI
+#   agent-queue-git status        [--only <repo>/<slug>]  read only: unpushed, uncommitted, your open PRs and their CI,
+#                                 logged and mailed to you; owners in policy.json status_mail_skip stay out of the mail
 #
 # Queued with `later --run <action>`. commit and amend take what is staged, else every tracked change; never an
 # untracked file. A conflict aborts and changes nothing. tag, delete-branch and every PR action keep the push hours.
 # The PR actions work on your own PRs only.
-# Test overrides: GH, AQ_ROOT, AQ_MAIN_ROOT, AQ_REMOTE_BASE, AQ_VISIBILITY, AQ_NOW, AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT, AQ_POLICY.
+# Test overrides: GH, AQ_ROOT, AQ_MAIN_ROOT, AQ_REMOTE_BASE, AQ_VISIBILITY, AQ_NOW, AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT, AQ_POLICY, AQ_MAILER.
 
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -27,6 +28,7 @@ GH=${GH:-gh}
 ROOT=${AQ_ROOT:-$HOME/dev/worktrees}
 POLICY=${AQ_POLICY:-$HOME/.config/laterq/policy.json}
 LOCK=${AQ_LOCK_BIN:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}
+MAILER=${AQ_MAILER:-$(cd "$(dirname "$0")" && pwd)/agent-queue-report}
 
 usage() { echo "agent-queue-git: $*" >&2; exit 2; }
 stop() { echo "STOP: $*"; exit 1; }
@@ -94,27 +96,45 @@ take_lock() {
 done_() { echo "OK $ACTION: $1"; alog "$ACTION" --job "$ACTION" --repo "${REPO:-$ONLY}" --detail "$1"; exit 0; }
 
 if [[ $ACTION == status ]]; then
+  skip=""
+  if [[ -e "$POLICY" ]]; then
+    skip=$(jq -r '.status_mail_skip // [] | .[]' "$POLICY") || stop "cannot read $POLICY, so nothing is mailed"
+  fi
+  # say <owner/name> <log line> <mail line>: an owner in status_mail_skip, or an unknown repo, stays out of the mail.
+  mail="" left=""
+  say() {
+    echo "$2"
+    if [[ -z "$skip" ]] || { [[ -n "$1" ]] && ! grep -qixF -- "${1%%/*}" <<<"$skip"; }; then mail+="- $3"$'\n'
+    else left+="${1:-unknown}"$'\n'; fi
+  }
   repos="" seen=0
   for w in "$ROOT"/${ONLY:-*/*}/; do   # ONLY is unquoted so that */* globs; it was checked above
     [[ -e "$w.git" ]] || continue
     seen=1; slug=${w#"$ROOT/"}; slug=${slug%/}
+    r=$(repo_of "$w") && repos+="$r"$'\n'
     dirty=$(git --no-optional-locks -C "$w" status --porcelain 2>/dev/null | grep -c .)
     ahead=$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
-    [[ $dirty -eq 0 && $ahead -eq 0 ]] ||
-      echo "$slug on $(git -C "$w" symbolic-ref --short -q HEAD || echo detached): $ahead unpushed, $dirty uncommitted"
-    r=$(repo_of "$w") && repos+="$r"$'\n'
+    [[ $dirty -eq 0 && $ahead -eq 0 ]] && continue
+    line="$slug on $(git -C "$w" symbolic-ref --short -q HEAD || echo detached): $ahead unpushed, $dirty uncommitted"
+    say "$r" "$line" "$line"
   done
   [[ $seen -eq 1 ]] || stop "no worktree ${ONLY:-under $ROOT}"
   for r in $(printf '%s' "$repos" | sort -u); do
-    prs=$("$GH" pr list --repo "$r" --author @me --state open --json number,title,isDraft,statusCheckRollup) || { echo "$r: cannot list PRs"; continue; }
-    jq -r --arg r "$r" '.[]
+    prs=$("$GH" pr list --repo "$r" --author @me --state open --json number,title,isDraft,statusCheckRollup) || { say "$r" "$r: cannot list PRs" "$r: cannot list PRs"; continue; }
+    # The mail links each PR and leaves its title out.
+    while IFS=$'\t' read -r n ci t; do
+      [[ -n "$n" ]] && say "$r" "$r#$n $ci: $t" "https://github.com/$r/pull/$n $ci"
+    done <<<"$(jq -r '.[]
       | [.statusCheckRollup[]? | if (.conclusion // "") != "" then .conclusion else .state // "PENDING" end] as $c
       | (if $c == [] then "no checks"
          elif any($c[]; IN("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")) then "CI failing"
          elif any($c[]; IN("PENDING", "EXPECTED")) then "CI pending"
          else "CI passing" end) as $ci
-      | "\($r)#\(.number) \(if .isDraft then "draft, " else "" end)\($ci): \(.title)"' <<<"$prs"
+      | "\(.number)\t\(if .isDraft then "draft, " else "" end)\($ci)\t\(.title)"' <<<"$prs")"
   done
+  [[ -n "$mail$left" ]] || mail="- nothing unpushed, uncommitted or open"$'\n'
+  [[ -z "$left" ]] || { n=$(printf '%s' "$left" | sort -u | grep -c .); mail+="- $n repo$([[ $n == 1 ]] || echo s) left out (status_mail_skip)"$'\n'; }
+  "$MAILER" --send "Agent queue status" <<<"Agent queue status: ${ONLY:-all worktrees}"$'\n\n'"${mail%$'\n'}" || stop "the status was not mailed"
   done_ "${ONLY:-all worktrees}"
 fi
 

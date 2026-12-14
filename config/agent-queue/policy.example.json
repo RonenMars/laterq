@@ -70,6 +70,7 @@
     "aud": "YOUR_ACCESS_AUD"
   },
   "push_anytime": [],
+  "status_mail_skip": [],
   "deploys": {
     "site": {
       "dir": "/path/to/checkout",

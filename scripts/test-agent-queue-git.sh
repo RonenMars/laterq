@@ -26,6 +26,9 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$T/gh"
+# mailer stub: keeps the arguments and the body; MAIL_RC fails it
+printf '#!/bin/bash\necho "$*" >"$T/mail.args"; cat >"$T/mail"; exit "${MAIL_RC:-0}"\n' >"$T/mailer"; chmod +x "$T/mailer"
+export AQ_MAILER=$T/mailer
 
 # reset: upstream o/r, its main checkout, and a worktree r/x on feat/x with one commit
 reset() {
@@ -195,6 +198,13 @@ reset; echo d >>"$W/f"
 PR_LIST='[{"number":4,"title":"feat: x","isDraft":true,"statusCheckRollup":[{"conclusion":"FAILURE"}]},{"number":5,"title":"fix: y","isDraft":false,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":""}]}]' run status
 check "status lists unpushed and uncommitted work" '[ $rc = 0 ] && echo "$out" | grep -qx "r/x on feat/x: 1 unpushed, 1 uncommitted"'
 check "status lists your open PRs with their CI" 'echo "$out" | grep -qx "o/r#4 draft, CI failing: feat: x" && echo "$out" | grep -qx "o/r#5 CI pending: fix: y"'
+check "status mails the report, PRs as links without their titles" 'grep -qx -- "--send Agent queue status" "$T/mail.args" && grep -qx -- "- r/x on feat/x: 1 unpushed, 1 uncommitted" "$T/mail" && grep -qx -- "- https://github.com/o/r/pull/4 draft, CI failing" "$T/mail" && ! grep -q "feat: x\|fix: y" "$T/mail"'
+echo '{"status_mail_skip":["O"]}' >"$T/policy.json"
+PR_LIST='[{"number":4,"title":"t","isDraft":false,"statusCheckRollup":[]}]' AQ_POLICY=$T/policy.json run status
+check "a skipped owner stays in the log and out of the mail" '[ $rc = 0 ] && echo "$out" | grep -q "^o/r#4" && ! grep -q "o/r\|r/x" "$T/mail" && grep -q "1 repo left out" "$T/mail"'
+echo 'not json' >"$T/policy.json"; rm -f "$T/mail"
+AQ_POLICY=$T/policy.json run status; check "an unreadable policy mails nothing" '[ $rc = 1 ] && [ ! -e "$T/mail" ]'
+MAIL_RC=1 run status; check "a mail that was not sent fails the job" '[ $rc = 1 ]'
 AQ_VISIBILITY=PUBLIC AQ_NOW=$(at 10:00) run status --only r/x; check "status reads during the hold" '[ $rc = 0 ]'
 run status --only r/none; check "status of a missing worktree fails" '[ $rc = 1 ]'
 
