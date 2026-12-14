@@ -360,6 +360,8 @@ launchd (WatchPaths) ──▶ later intake ──▶ later ... --token <name> �
 **Git scripts.** `queue_job` takes `run` instead of a prompt: `push-prs` or `fork-pr` with `only` (`<repo>/<slug>`), `merge-pr` with `repo` and `pr` or `branch`, or one of the Git actions with that section's options as fields.
 The token's entry decides: `allow` must list that script, and the job waits in `inbox/` unless the entry says `review: false`.
 The door queues no other script, so never a deploy.
+A script job queued with a token runs with git hooks off (`core.hooksPath=/dev/null`): the same token may queue a prompt job, which can edit a tracked hook that would then run unsandboxed.
+Such a push therefore skips the repo's pre-push checks, and an edited hook still runs if you push by hand or queue the push yourself, so read the diff first.
 A token that allows one of these can name any worktree under `~/dev/worktrees`, private repos included, so keep its review on unless it should publish unattended.
 The only deletion is `delete-branch`, under the rules in Git actions; `merge-pr` pushes a branch it rebased with `--force-with-lease`.
 

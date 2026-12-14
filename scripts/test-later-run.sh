@@ -456,5 +456,21 @@ echo '{"tokens": {"dflt": {"allow": ["prompt"], "max_budget_usd": 1}}}' >"$T/dh/
 dt=$(env -u AQ_BIN -u AQ_POLICY HOME="$T/dh" "$LATER" --token dflt --cwd "$W" --budget 1 "hi" 2>/dev/null)
 check "the default policy is read from ~/.config/laterq" '[ -f "$dt" ] && grep -q "# token: dflt" "$dt"'
 
+# A token's script job runs with git hooks off: its own sandboxed prompt job can edit a tracked hook.
+H=$T/root/h/w
+git init -q -b feat/x "$H"; git -C "$H" config user.name t; git -C "$H" config user.email t@t; git -C "$H" config commit.gpgsign false
+mkdir "$H/hooks"; printf '#!/bin/sh\ntouch "%s/hook-ran"\n' "$T" > "$H/hooks/pre-commit"; chmod +x "$H/hooks/pre-commit"
+git -C "$H" add -A; git -C "$H" commit -qm "chore: init"; git -C "$H" config core.hooksPath hooks
+git -C "$H" remote add origin git@github.com:o/h.git
+run_commit() {
+  echo x >> "$H/f"; git -C "$H" add f; rm -f "$T/hook-ran"
+  job=$(AQ_BIN=$HERE/../bin "$LATER" "$@" --run commit --only h/w --message "chore: x" 2>/dev/null) && bash "$job" >"$T/job.log" 2>&1
+}
+pol '{open: {allow: ["commit"]}}'
+run_commit --token open; rc=$?
+check "a token's script job commits without running the repo's hooks" '[ $rc = 0 ] && [ ! -e $T/hook-ran ] && [ "$(git -C "$H" rev-list --count HEAD)" = 2 ]'
+run_commit; rc=$?
+check "a job queued without a token still runs the repo's hooks" '[ $rc = 0 ] && [ -e $T/hook-ran ]'
+
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

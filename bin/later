@@ -56,6 +56,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
+  later --run commit|amend|revert|cherry-pick|sync|branch|tag|close-pr|delete-branch [--only <repo>/<slug>] [--message <t>] [--commit <sha>] [--branch <b>] [--tag <t>] [--repo <o/r>] [--pr <n>]
   later --run fork-pr (--only <repo>/<slug> | --worktree <path>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
@@ -540,6 +541,8 @@ if [[ -n "$run" ]]; then
     [[ -n "$token" ]] && echo "# token: $token"
     echo "# queued: $(date +%Y-%m-%dT%H:%M)"
     [[ -n "$dep" ]] && echo "# depends-on: $dep"
+    # A token's prompt job can edit a tracked hook, which would then run here unsandboxed: a token's script job runs none.
+    [[ -n "$token" ]] && echo 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null'
     printf '%q' "${body[0]}"
     i=1; while [[ $i -lt ${#body[@]} ]]; do printf ' %q' "${body[$i]}"; i=$((i + 1)); done
     echo
