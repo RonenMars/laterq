@@ -6,7 +6,7 @@
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run fork-pr (--only <repo>/<slug> | --worktree <path>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
-#   later --run <git action> ... (see bin/agent-queue-git: commit amend revert cherry-pick sync branch tag close-pr delete-branch)
+#   later --run <git action> ... (see bin/agent-queue-git: commit amend revert cherry-pick sync branch tag close-pr delete-branch edit-pr comment-pr draft-pr ready-pr reopen-pr rerun-ci status)
 #   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
 #   later list [--pile pending|inbox|running|done|failed]
@@ -42,7 +42,7 @@ ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
-GIT_RUNS='commit amend revert cherry-pick sync branch tag close-pr delete-branch'   # --run names that are bin/agent-queue-git actions
+GIT_RUNS='commit amend revert cherry-pick sync branch tag close-pr delete-branch edit-pr comment-pr draft-pr ready-pr reopen-pr rerun-ci status'   # --run names that are bin/agent-queue-git actions
 RUNS="merge-pr push-prs fork-pr deploy $GIT_RUNS"   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
 POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
@@ -56,7 +56,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
-  later --run commit|amend|revert|cherry-pick|sync|branch|tag|close-pr|delete-branch [--only <repo>/<slug>] [--message <t>] [--commit <sha>] [--branch <b>] [--tag <t>] [--repo <o/r>] [--pr <n>]
+  later --run commit|amend|revert|cherry-pick|sync|branch|tag|close-pr|delete-branch|edit-pr|comment-pr|draft-pr|ready-pr|reopen-pr|rerun-ci|status [--only <repo>/<slug>] [--message <t>] [--commit <sha>] [--branch <b>] [--tag <t>] [--repo <o/r>] [--pr <n>]
   later --run fork-pr (--only <repo>/<slug> | --worktree <path>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
@@ -420,7 +420,8 @@ elif [[ -n "$run" ]]; then
     *)
       [[ ${#wts[@]} -eq 0 ]] || die "$run takes --only, not --worktree"
       case "$run" in
-        close-pr | delete-branch) [[ ${#onlys[@]} -eq 0 ]] || die "$run takes --repo, not --only" ;;
+        *-pr | rerun-ci | delete-branch) [[ ${#onlys[@]} -eq 0 ]] || die "$run takes --repo, not --only" ;;
+        status) [[ ${#onlys[@]} -le 1 && -z "$repo$pr$branch" ]] || die "status takes at most one --only and nothing else" ;;
         *) [[ ${#onlys[@]} -eq 1 && -z "$repo$pr" ]] || die "$run needs exactly one --only, and no --repo or --pr" ;;
       esac
       gargs=("$run")
@@ -464,7 +465,7 @@ elif [[ -z "$run" ]]; then
   # the path goes into the job's Read() and Edit() rules, so no character that could end a rule and start another
   [[ "$dir" =~ ^[A-Za-z0-9._/@+-]+$ ]] || die "--cwd path may hold only letters, digits and ._/@+-"
 elif [[ " $GIT_RUNS " == *" $run "* ]]; then
-  [[ -n "$repo" || "$run" == branch ]] || repo=$(github_repo_of "$ROOT/${onlys[0]}") || repo=
+  [[ -n "$repo" || "$run" == branch || ${#onlys[@]} -eq 0 ]] || repo=$(github_repo_of "$ROOT/${onlys[0]}") || repo=
 elif [[ "$run" == push-prs || "$run" == fork-pr ]]; then
   wts_canon=(); origins=()
   if [[ ${#onlys[@]} -gt 0 ]]; then
@@ -499,7 +500,8 @@ if [[ -n "$run" ]]; then
     merge-pr) prompt="$run $repo ${pr:-$branch}" ;;
     deploy) prompt="deploy $deploy"; repo=$(github_repo_of "$ddir") || repo= ;;
     commit | amend | revert | cherry-pick | sync | branch | tag) prompt="$run ${onlys[0]}" ;;
-    close-pr) prompt="$run $repo $pr" ;;
+    *-pr | rerun-ci) prompt="$run $repo $pr" ;;
+    status) prompt="$run ${onlys[0]:-all}" ;;
     delete-branch) prompt="$run $repo $branch" ;;
     push-prs|fork-pr)
       prompt=$run

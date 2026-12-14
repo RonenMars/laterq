@@ -10,9 +10,14 @@
 #   agent-queue-git tag           --only <repo>/<slug> --tag <name>            tag a pushed HEAD and push the tag
 #   agent-queue-git close-pr      --repo <owner/name> --pr <n>                 your own PR; its branch stays
 #   agent-queue-git delete-branch --repo <owner/name> --branch <name>          only if its tip is in a merged or closed PR
+#   agent-queue-git edit-pr       --repo <owner/name> --pr <n> --message <conventional title and body>
+#   agent-queue-git comment-pr    --repo <owner/name> --pr <n> --message <text>   your PR in your repo
+#   agent-queue-git draft-pr | ready-pr | reopen-pr | rerun-ci --repo <owner/name> --pr <n>
+#   agent-queue-git status        [--only <repo>/<slug>]  read only: unpushed, uncommitted, your open PRs and their CI
 #
 # Queued with `later --run <action>`. commit and amend take what is staged, else every tracked change; never an
-# untracked file. A conflict aborts and changes nothing. tag, close-pr and delete-branch keep the push hours.
+# untracked file. A conflict aborts and changes nothing. tag, delete-branch and every PR action keep the push hours.
+# The PR actions work on your own PRs only.
 # Test overrides: GH, AQ_ROOT, AQ_MAIN_ROOT, AQ_REMOTE_BASE, AQ_VISIBILITY, AQ_NOW, AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT, AQ_POLICY.
 
 set -uo pipefail
@@ -52,7 +57,8 @@ good_message() { local first=${MESSAGE%%$'\n'*}; [[ "$first" =~ $title && "$firs
 case $ACTION in
   commit | amend | revert | cherry-pick | sync | branch | tag)
     [[ "$ONLY" =~ $name && "/$ONLY/" != */./* && "/$ONLY/" != */../* ]] || usage "--only must be <repo>/<slug>" ;;
-  close-pr | delete-branch) [[ "$REPO" =~ $name ]] || usage "--repo must be <owner/name>" ;;
+  close-pr | edit-pr | comment-pr | draft-pr | ready-pr | reopen-pr | rerun-ci | delete-branch) [[ "$REPO" =~ $name ]] || usage "--repo must be <owner/name>" ;;
+  status) [[ -z "$ONLY" ]] || [[ "$ONLY" =~ $name && "/$ONLY/" != */./* && "/$ONLY/" != */../* ]] || usage "--only must be <repo>/<slug>" ;;
   *) usage "no action '$ACTION'" ;;
 esac
 case $ACTION in
@@ -61,7 +67,11 @@ case $ACTION in
   revert | cherry-pick) [[ "$COMMIT" =~ ^[0-9a-f]{7,40}$ ]] || usage "--commit must be a commit sha" ;;
   branch | delete-branch) ref "$BRANCH" || usage "--branch must be a git branch name" ;;
   tag) ref "$TAG" || usage "--tag must be a tag name" ;;
-  close-pr) [[ "$PR" =~ ^[0-9]+$ ]] || usage "--pr must be a number" ;;
+  *-pr | rerun-ci) [[ "$PR" =~ ^[0-9]+$ ]] || usage "--pr must be a number" ;;
+esac
+case $ACTION in
+  edit-pr) good_message ;;
+  comment-pr) [[ -n "$MESSAGE" ]] || usage "comment-pr needs --message" ;;
 esac
 
 init=${AQ_SSH_INIT-$HOME/dotfiles/shell/ssh-agent-init.sh}
@@ -83,15 +93,69 @@ take_lock() {
 }
 done_() { echo "OK $ACTION: $1"; alog "$ACTION" --job "$ACTION" --repo "${REPO:-$ONLY}" --detail "$1"; exit 0; }
 
+if [[ $ACTION == status ]]; then
+  repos="" seen=0
+  for w in "$ROOT"/${ONLY:-*/*}/; do   # ONLY is unquoted so that */* globs; it was checked above
+    [[ -e "$w.git" ]] || continue
+    seen=1; slug=${w#"$ROOT/"}; slug=${slug%/}
+    dirty=$(git --no-optional-locks -C "$w" status --porcelain 2>/dev/null | grep -c .)
+    ahead=$(git -C "$w" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
+    [[ $dirty -eq 0 && $ahead -eq 0 ]] ||
+      echo "$slug on $(git -C "$w" symbolic-ref --short -q HEAD || echo detached): $ahead unpushed, $dirty uncommitted"
+    r=$(repo_of "$w") && repos+="$r"$'\n'
+  done
+  [[ $seen -eq 1 ]] || stop "no worktree ${ONLY:-under $ROOT}"
+  for r in $(printf '%s' "$repos" | sort -u); do
+    prs=$("$GH" pr list --repo "$r" --author @me --state open --json number,title,isDraft,statusCheckRollup) || { echo "$r: cannot list PRs"; continue; }
+    jq -r --arg r "$r" '.[]
+      | [.statusCheckRollup[]? | if (.conclusion // "") != "" then .conclusion else .state // "PENDING" end] as $c
+      | (if $c == [] then "no checks"
+         elif any($c[]; IN("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")) then "CI failing"
+         elif any($c[]; IN("PENDING", "EXPECTED")) then "CI pending"
+         else "CI passing" end) as $ci
+      | "\($r)#\(.number) \(if .isDraft then "draft, " else "" end)\($ci): \(.title)"' <<<"$prs"
+  done
+  done_ "${ONLY:-all worktrees}"
+fi
+
 case $ACTION in
-  close-pr)
+  *-pr | rerun-ci)
     open_hours "$REPO"
     take_lock "$REPO"
     me=$("$GH" api user -q .login) && [[ -n "$me" ]] || stop "cannot tell your GitHub login"
     info=$("$GH" pr view "$PR" --repo "$REPO" --json author,state -q '.author.login + " " + .state') || stop "cannot read PR $PR"
-    [[ "$info" == "$me OPEN" ]] || stop "PR $PR is not an open PR of yours ($info)"
-    "$GH" pr close "$PR" --repo "$REPO" || stop "gh pr close failed"
-    done_ "closed $REPO#$PR" ;;
+    [[ "${info% *}" == "$me" ]] || stop "PR $PR is not a PR of yours ($info)"
+    state=${info##* }
+    case $ACTION in
+      edit-pr | comment-pr) ;;
+      reopen-pr) [[ $state == CLOSED ]] || stop "PR $PR is $state, not closed" ;;
+      *) [[ $state == OPEN ]] || stop "PR $PR is $state, not open" ;;
+    esac
+    extra=()
+    case $ACTION in
+      close-pr) verb=close ;;
+      reopen-pr) verb=reopen ;;
+      ready-pr) verb=ready ;;
+      draft-pr) verb=ready extra=(--undo) ;;
+      comment-pr)
+        [[ "${REPO%%/*}" == "$me" ]] || stop "comments go only to repos you own, not $REPO"
+        verb=comment extra=(--body "$MESSAGE") ;;
+      edit-pr)
+        subject=${MESSAGE%%$'\n'*}; body=${MESSAGE#"$subject"}
+        while [[ "$body" == $'\n'* ]]; do body=${body#?}; done
+        verb=edit extra=(--title "$subject")
+        [[ -z "$body" ]] || extra+=(--body "$body") ;;
+      rerun-ci)
+        head=$("$GH" pr view "$PR" --repo "$REPO" --json headRefOid -q .headRefOid) || stop "cannot read PR $PR"
+        # pull_request runs only, so a rerun never repeats a push or deploy workflow.
+        ids=$("$GH" run list --repo "$REPO" --commit "$head" --event pull_request --status failure --json databaseId) || stop "cannot list the runs"
+        ids=$(jq -r '.[].databaseId' <<<"$ids")
+        [[ -n "$ids" ]] || stop "PR $PR has no failed pull_request run"
+        for id in $ids; do "$GH" run rerun "$id" --repo "$REPO" --failed || stop "rerun of $id failed"; done
+        done_ "reran the failed CI of $REPO#$PR" ;;
+    esac
+    "$GH" pr "$verb" "$PR" --repo "$REPO" ${extra[@]+"${extra[@]}"} || stop "gh pr $verb failed"
+    done_ "$ACTION $REPO#$PR" ;;
   delete-branch)
     open_hours "$REPO"
     take_lock "$REPO"
