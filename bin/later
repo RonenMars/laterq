@@ -268,7 +268,9 @@ intake_one() {
   case "$op" in
     queue)
       # Only these fields become options, each value one argv word; --token comes last and the prompt after --.
-      for k in at:--at cwd:--cwd kind:--kind depends_on:--depends-on; do
+      # The git scripts only, never a deploy; the token's allow list and review flag still decide, as for any job.
+      v=$(arg run) && [[ ! "$v" =~ ^(push-prs|fork-pr|merge-pr)$ ]] && { door_refuse "token $tname: the door queues no script but push-prs, fork-pr and merge-pr"; return; }
+      for k in at:--at cwd:--cwd kind:--kind depends_on:--depends-on run:--run only:--only repo:--repo pr:--pr branch:--branch; do
         v=$(arg "${k%%:*}") && argv+=("${k#*:}" "$v")
       done
       # No budget asked for: the token's cap when it is below the default of 2 (the queue option loop's), so a capped caller need not name one.

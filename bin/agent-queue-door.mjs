@@ -69,9 +69,11 @@ export async function verify(jwt) {
 
 const str = { type: 'string' };
 const TOOLS = [
-  { name: 'queue_job', description: 'Queue a Claude Code prompt to run unattended on the Mac, inside a worktree under ~/dev/worktrees. The job waits in inbox/ for approval unless the caller\'s token skips review. Answers the job name.',
-    inputSchema: { type: 'object', required: ['prompt'], properties: {
-      prompt: { ...str, description: 'What the job should do.' }, cwd: { ...str, description: 'Worktree path under ~/dev/worktrees (prompt jobs).' },
+  { name: 'queue_job', description: 'Queue a Claude Code prompt to run unattended on the Mac, inside a worktree under ~/dev/worktrees. Or, with run and no prompt: "push-prs" (with only) pushes a worktree branch and opens its PR; "fork-pr" (with only) does the same through your fork; "merge-pr" (with repo and pr or branch) squash-merges your own PR once CI is green. The job waits in inbox/ for approval unless the caller\'s token skips review. Answers the job name.',
+    inputSchema: { type: 'object', properties: {
+      prompt: { ...str, description: 'What the job should do. Required unless run is set.' },
+      run: { ...str, enum: ['push-prs', 'fork-pr', 'merge-pr'], description: 'A git script instead of a prompt.' }, only: { ...str, description: 'push-prs, fork-pr: the worktree as <repo>/<slug> under ~/dev/worktrees.' },
+      repo: { ...str, description: 'merge-pr: owner/name.' }, pr: { type: ['number', 'string'], description: 'merge-pr: the PR number.' }, branch: { ...str, description: 'merge-pr: the branch, instead of pr.' }, cwd: { ...str, description: 'Worktree path under ~/dev/worktrees (prompt jobs).' },
       kind: { ...str, description: 'A job kind such as web-test, instead of cwd.' }, at: { ...str, description: 'HH:MM or YYYY-MM-DDTHH:MM, local time; default now.' },
       depends_on: { ...str, description: 'A job name that must finish first.' }, budget: { type: ['number', 'string'], description: 'Dollars, within the token cap.' },
       review: { type: 'boolean', description: 'Hold the job for approval even if the token skips review.' }, from: { ...str, description: 'A label for who queued it.' } } } },
@@ -112,10 +114,12 @@ async function callTool(jwt, name, a = {}) {
   const pick = (...ks) => Object.fromEntries(ks.filter((k) => a[k] !== undefined).map((k) => [k, a[k]]));
   switch (name) {
     case 'queue_job':
-      if (typeof a.prompt !== 'string' || !a.prompt.trim()) return text({ ok: false, error: 'prompt is required' }, true);
-      if (a.prompt.length > MAX_PROMPT) return text({ ok: false, error: `prompt is over ${MAX_PROMPT} characters` }, true);
+      // later checks what each run needs.
+      if (a.run === undefined && (typeof a.prompt !== 'string' || !a.prompt.trim())) return text({ ok: false, error: 'prompt is required' }, true);
+      if (a.prompt?.length > MAX_PROMPT) return text({ ok: false, error: `prompt is over ${MAX_PROMPT} characters` }, true);
       if (a.budget !== undefined) a.budget = String(a.budget);
-      return ask(jwt, 'queue', pick('prompt', 'cwd', 'kind', 'at', 'depends_on', 'budget', 'review', 'from'));
+      if (a.pr !== undefined) a.pr = String(a.pr);
+      return ask(jwt, 'queue', pick('prompt', 'cwd', 'kind', 'run', 'only', 'repo', 'pr', 'branch', 'at', 'depends_on', 'budget', 'review', 'from'));
     case 'move_job': return ask(jwt, 'move', pick('job', 'at'));
     case 'cancel_job': return ask(jwt, 'cancel', pick('job', 'chain'));
     case 'list_jobs': {
