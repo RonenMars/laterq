@@ -29,6 +29,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
 | `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
 | `LaunchAgents/com.ronenmars.agent-queue-intake.plist.tmpl` | Runs `later intake` when a request file lands, and every 60s |
+| `bin/agent-queue-git` | The single git actions (see Git actions) |
 | `bin/agent-queue-deploy` | Runs one deploy command the policy lists, in its dir, unless the push hold applies to the dir's repo (see Deploys) |
 | `bin/agent-queue-chrome-gate` | Hook of a kind job: refuses every tool until the job has selected the kind's browser, any other browser, and `navigate` to a host outside the kind's list |
 
@@ -236,6 +237,31 @@ Through the MCP door it needs a token that allows `fork-pr` (see MCP door, Git s
 
 `scripts/test-agent-queue-fork-pr.sh` (20 checks) runs it against two local bare repos and a fake `gh`. Not verified against GitHub.
 
+## Git actions
+
+`later --run <action>` queues one git action, run by `bin/agent-queue-git`.
+
+| Action | Options | What it does |
+|---|---|---|
+| `commit` | `--only --message` | Commits what is staged, else every tracked change; never an untracked file |
+| `amend` | `--only [--message]` | Amends `HEAD`, only while it is on no remote |
+| `revert` | `--only --commit` | Commits the reverse of a commit, titled `revert: <subject>` |
+| `cherry-pick` | `--only --commit` | Applies a commit to the branch |
+| `sync` | `--only` | Fetches, fast-forwards `main`, rebases the branch's unpushed commits on it |
+| `branch` | `--only --branch` | Creates the branch and the worktree `<repo>/<slug>` from the default branch |
+| `tag` | `--only --tag` | Tags a `HEAD` that is already pushed and pushes the tag; a tag can start a release in some repos |
+| `close-pr` | `--repo --pr` | Closes your own open PR and keeps its branch |
+| `delete-branch` | `--repo --branch` | Deletes a remote branch whose exact tip is the head of a merged or closed PR of that repo |
+
+`--only` is `<repo>/<slug>` under `~/dev/worktrees`; `commit`, `amend`, `revert`, `cherry-pick` and `sync` refuse a branch that is `main`, `master` or the default.
+Nothing here removes work that exists nowhere else: there is no force push, reset, worktree removal or local branch or tag deletion.
+A conflict aborts and leaves the worktree as it was, and `sync`, `revert` and `cherry-pick` refuse a dirty one.
+`delete-branch` also refuses the default branch and a branch that an open PR uses as head or base, and its delete fails if the branch moved after the checks; the job log names the old tip.
+`tag`, `close-pr` and `delete-branch` keep the push hours.
+A token needs the action's name in `allow`.
+
+`scripts/test-agent-queue-git.sh` (44 checks) runs them against local bare repos and a fake `gh`. Not verified against GitHub.
+
 ## Install
 
 `scripts/install.sh` copies `config/agent-queue/policy.example.json` to `~/.config/laterq/policy.json` when that file is missing, renders the three plists with this checkout's path, writes them to `~/Library/LaunchAgents` and bootstraps them.
@@ -331,11 +357,13 @@ launchd (WatchPaths) ──▶ later intake ──▶ later ... --token <name> �
 ```
 
 - **Edge.** Access refuses a request without a valid service token or OAuth access token with 401 before it reaches the Mac. The app has two policies: a Service Auth (`non_identity`) rule naming the `later-remote` token, and since step 6 an Allow rule for the owner's email (see Chat clients).
-**Git scripts.** `queue_job` takes `run` instead of a prompt: `push-prs` or `fork-pr` with `only` (`<repo>/<slug>`), or `merge-pr` with `repo` and `pr` or `branch`.
+**Git scripts.** `queue_job` takes `run` instead of a prompt: `push-prs` or `fork-pr` with `only` (`<repo>/<slug>`), `merge-pr` with `repo` and `pr` or `branch`, or one of the Git actions with that section's options as fields.
 The token's entry decides: `allow` must list that script, and the job waits in `inbox/` unless the entry says `review: false`.
 The door queues no other script, so never a deploy.
+A script job queued with a token runs with git hooks off (`core.hooksPath=/dev/null`): the same token may queue a prompt job, which can edit a tracked hook that would then run unsandboxed.
+Such a push therefore skips the repo's pre-push checks, and an edited hook still runs if you push by hand or queue the push yourself, so read the diff first.
 A token that allows one of these can name any worktree under `~/dev/worktrees`, private repos included, so keep its review on unless it should publish unattended.
-None of the three deletes a branch or a tag; `merge-pr` pushes a branch it rebased with `--force-with-lease`.
+The only deletion is `delete-branch`, under the rules in Git actions; `merge-pr` pushes a branch it rebased with `--force-with-lease`.
 
 - **Door** (`bin/agent-queue-door.mjs`, Node stdlib only). Serves `POST /mcp` only (other paths 404, other methods 405, no event stream), JSON responses, bodies up to 256 KB. Every request needs a `Cf-Access-Jwt-Assertion` that is RS256, signed by a key in the team's JWKS (`<team>/cdn-cgi/access/certs`, refetched at most once a minute), with the team as `iss`, the app's AUD in `aud`, an unexpired numeric `exp`, and either a `common_name` (the service token's Client ID) or, without one, an `email` holding an `@` (a signed-in person); anything else gets 401. A JWT with a `common_name` is judged by it alone, never by an email beside it. A door started without `AQ_TEAM_DOMAIN` and `AQ_AUD` refuses everything. A verified caller must also be named in the policy: `bin/agent-queue-door up` passes every token's `access_client_id` and `access_email` as `AQ_ALLOW`, and anyone else gets 403 (added 2026-12-11, so widening the Access policies alone exposes nothing; re-run `up` after editing the policy's tokens). Tools: `queue_job` (prompt up to 16 KB, optional `cwd`, `kind`, `at`, `depends_on`, `budget`, `review`, `from`), `list_jobs` (optional `pile`), `show_job`, `move_job`, `cancel_job`. `list_jobs` and `show_job` read `snapshot.json`; the others wait up to 20 s for intake's answer.
 - **Container** (`bin/agent-queue-door up`). `gcr.io/distroless/nodejs24-debian13:nonroot` (no shell), read-only root, all capabilities dropped, `no-new-privileges`, 128 MB, 64 pids, published on `127.0.0.1:8795` only. It mounts the script read-only and `~/.agent-queue/door` as `/queue`, and sees nothing else: no queue piles, no policy, no credentials.
@@ -377,7 +405,7 @@ With OAuth on, Access answers non-browser clients with 401 instead of a redirect
 
 ### Verified and not
 
-`scripts/test-agent-queue-door.sh` (91 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, the door's allow list (a valid token for an unnamed Client ID or email, or a prefix of a named one, gets 403, and an empty list refuses everyone), and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce; the allow list added four mutants, three killed, and the survivor deleted an empty-name filter that `verify` makes unreachable. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Connector live on 2026-12-11: claude.ai added it as a custom connector with OAuth detected and automatic client registration (DCR), the owner signed in through Access, and a chat's `queue_job` put a job in `inbox/` with `# token: chat` and `# budget-usd: 0.5` (then cancelled). Not yet checked: whether the connector shows in the mobile apps.
+`scripts/test-agent-queue-door.sh` (97 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, the door's allow list (a valid token for an unnamed Client ID or email, or a prefix of a named one, gets 403, and an empty list refuses everyone), and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce; the allow list added four mutants, three killed, and the survivor deleted an empty-name filter that `verify` makes unreachable. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Connector live on 2026-12-11: claude.ai added it as a custom connector with OAuth detected and automatic client registration (DCR), the owner signed in through Access, and a chat's `queue_job` put a job in `inbox/` with `# token: chat` and `# budget-usd: 0.5` (then cancelled). Not yet checked: whether the connector shows in the mobile apps.
 
 ## Activity log and daily report
 

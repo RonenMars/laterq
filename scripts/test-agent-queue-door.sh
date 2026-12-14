@@ -153,6 +153,15 @@ r=$(req queue '{"run":"merge-pr","repo":"o/r","pr":"9"}'); mgj=$(jq -r '.job // 
 check "a token that allows merge-pr queues it, held" '[ -n "$mgj" ] && grep -q -- "agent-queue-merge-pr --repo o/r --pr 9 --from door" "$T/q/inbox/$mgj"'
 r=$(req queue '{"run":"deploy"}')
 check "the door queues no deploy, even for a token that allows it" 'jq -e ".ok == false and (.error | test(\"the door queues\"))" <<<"$r" >/dev/null'
+r=$(req queue '{"run":"commit delete-branch"}')
+check "two run names in one value are refused" 'jq -e ".ok == false and (.error | test(\"the door queues\"))" <<<"$r" >/dev/null'
+pol '{"remote": {"allow": ["commit", "close-pr", "delete-branch"], "access_client_id": "cid-remote.access"}}'
+r=$(req queue '{"run":"commit","only":"r/w","message":"fix: a thing\n\n$(touch nope)"}'); gj=$(jq -r '.job // empty' <<<"$r")
+check "commit is queued held, its message one quoted word" '[ -n "$gj" ] && grep -q -- "agent-queue-git commit --only r/w --message \$.fix: a thing.n.n\$(touch nope). --from door" "$T/q/inbox/$gj"'
+r=$(req queue '{"run":"delete-branch","repo":"o/r","branch":"feat/x"}'); gj=$(jq -r '.job // empty' <<<"$r")
+check "delete-branch is queued held" '[ -n "$gj" ] && grep -q -- "agent-queue-git delete-branch --repo o/r --branch feat/x --from door" "$T/q/inbox/$gj"'
+r=$(req queue '{"run":"sync","only":"r/w"}')
+check "a git action the token does not list is refused" 'jq -e ".ok == false and (.error | test(\"may not queue sync\"))" <<<"$r" >/dev/null'
 r=$(req queue '{"run":"fork-pr","only":"r/w","prompt":"and also this"}')
 check "a fork-pr request with a prompt is refused" 'jq -e ".ok == false" <<<"$r" >/dev/null'
 r=$(req queue '{"run":"fork-pr","only":"r/../../x"}')
@@ -225,6 +234,11 @@ r=$(call queue_job '{"run":"fork-pr"}'); check "queue_job with run and no only i
 pol '{"remote": {"allow": ["merge-pr"], "access_client_id": "cid-remote.access"}}'
 r=$(call queue_job '{"run":"merge-pr","repo":"o/r","pr":9}')
 check "queue_job takes a merge-pr request with a numeric pr" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
+pol '{"remote": {"allow": ["tag", "revert"], "access_client_id": "cid-remote.access"}}'
+r=$(call queue_job '{"run":"tag","only":"r/w","tag":"v1"}')
+check "queue_job passes the tag" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
+r=$(call queue_job '{"run":"revert","only":"r/w","commit":"abc1234"}')
+check "queue_job passes the commit" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
 pol
 r=$(call queue_job '{"cwd":"x"}'); check "queue_job without a prompt is refused at the door" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
 r=$(call queue_job "{\"prompt\":\"$(head -c 20000 /dev/zero | tr '\0' a)\",\"cwd\":\"$W\"}"); check "a prompt over the cap is refused at the door" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
