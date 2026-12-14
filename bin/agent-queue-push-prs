@@ -2,7 +2,10 @@
 # agent-queue-push-prs — push worktree branches that have unpushed commits and open their PRs,
 # following the push-hours table in ~/.claude/CLAUDE.md. Dry run unless --apply.
 #
-#   agent-queue-push-prs [--apply] [--only <repo>/<slug>]... [--worktree <path>]... [--from <label>]
+#   agent-queue-push-prs [--apply] [--fork] [--only <repo>/<slug>]... [--worktree <path>]... [--from <label>]
+#
+# --fork (used by agent-queue-fork-pr): origin is your fork, the request goes to the upstream remote's repo as
+# <you>:<branch>, and a commit already on any remote is never redated.
 #
 # With no --only/--worktree: every worktree under ~/dev/worktrees/<repo>/<slug>.
 # --only and --worktree (repeatable) limit the run to those worktrees; a missing one is an error.
@@ -19,13 +22,16 @@
 # Takes the repo's queue lock around each push, so it never races a queued merge job.
 # Signing: sources ssh-agent-init.sh so a redate under launchd can sign (override: AQ_SSH_INIT).
 # Policy: AQ_POLICY (default ~/.config/laterq/policy.json), for push_anytime.
-# Test overrides: AQ_NOW (epoch), AQ_VISIBILITY (PRIVATE|PUBLIC), AQ_ROOT (worktree root), AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT.
+# Test overrides: GH, AQ_NOW (epoch), AQ_VISIBILITY (PRIVATE|PUBLIC), AQ_ROOT (worktree root), AQ_LOCK_BIN, AQ_LOCK_TIMEOUT, AQ_SSH_INIT.
 # ponytail: stacked branches are skipped, not stacked-PR'd; handle them by hand.
 
 set -uo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 APPLY=0
+FORK=0
+GH=${GH:-gh}
+parent=""   # --fork only: the original repo, owner/name
 ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 FROM=""
 onlys=()
@@ -33,11 +39,12 @@ wts=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply) APPLY=1; shift ;;
+    --fork) FORK=1; shift ;;
     --only) onlys+=("${2:-}"); shift 2 ;;
     --worktree) wts+=("${2:-}"); shift 2 ;;
     --from) FROM=${2:-}; shift 2 ;;
     -h|--help)
-      echo "usage: agent-queue-push-prs [--apply] [--only <repo>/<slug>]... [--worktree <path>]... [--from <label>]"
+      echo "usage: agent-queue-push-prs [--apply] [--fork] [--only <repo>/<slug>]... [--worktree <path>]... [--from <label>]"
       exit 0 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -87,8 +94,8 @@ wanted() {
 POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"
 anytime() { jq -e --arg r "$1" '(.push_anytime // []) | index($r) != null' "$POLICY" >/dev/null 2>&1; }
 LOCK="${AQ_LOCK_BIN:-$(cd "$(dirname "$0")" && pwd)/agent-queue-lock}"
-lock_repo() {   # owner/name from the origin URL
-  local u; u=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
+lock_repo() {   # owner/name from a remote's URL, origin by default
+  local u; u=$(git -C "$1" remote get-url "${2:-origin}" 2>/dev/null) || return 1
   [[ "$u" =~ [:/]([^/:]+)/([^/]+)$ ]] || return 1
   echo "${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
 }
@@ -115,6 +122,10 @@ for wt in "$ROOT"/*/*/; do
     base=$up
   else
     def=$(git -C "$wt" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+    # A fork's own default branch may be stale, so count from the original repo's.
+    if [[ $FORK -eq 1 ]] && git -C "$wt" remote get-url upstream >/dev/null 2>&1; then
+      def=$(git -C "$wt" symbolic-ref --short refs/remotes/upstream/HEAD 2>/dev/null || echo upstream/main)
+    fi
     base=$(git -C "$wt" merge-base HEAD "$def" 2>/dev/null) || continue
   fi
   n=$(git -C "$wt" rev-list --count "$base..HEAD")
@@ -154,7 +165,14 @@ push_one() {
   if ! git -C "$wt" push -q -u origin "$br"; then say "FAIL $tag: push rejected"; alog failed --job push-prs --repo "$lr" --detail "push of $br rejected"; return; fi
   alog pushed --job push-prs --repo "$lr" --detail "$br, $n commit(s)"
   if [[ "$state" != OPEN ]]; then
-    (cd "$wt" && gh pr create --fill-first --head "$br") || say "FAIL $tag: pushed, but gh pr create failed"
+    if [[ $FORK -eq 1 ]]; then
+      # --fill-first cannot read an <owner>:<branch> head, so fill from the first commit here.
+      first=$(git -C "$wt" rev-list --reverse "$base..HEAD" | head -1)
+      (cd "$wt" && "$GH" pr create --repo "$parent" --head "$head" \
+        --title "$(git -C "$wt" log -1 --format=%s "$first")" --body "$(git -C "$wt" log -1 --format=%b "$first")")
+    else
+      (cd "$wt" && "$GH" pr create --fill-first --head "$br")
+    fi || say "FAIL $tag: pushed, but gh pr create failed"
   fi
   say "$report"
 }
@@ -165,12 +183,23 @@ for c in "${cands[@]}"; do
 
   if is_stacked "$wt"; then say "SKIP $tag: stacked with another branch — handle by hand"; continue; fi
 
-  state=$(cd "$wt" && gh pr view "$br" --json state -q .state 2>/dev/null || true)
+  head=$br; prrepo=()
+  if [[ $FORK -eq 1 ]]; then
+    # Before the fork exists, origin is still the original repo and the fork's owner is you.
+    if git -C "$wt" remote get-url upstream >/dev/null 2>&1; then
+      parent=$(lock_repo "$wt" upstream); owner=$(lock_repo "$wt"); owner=${owner%%/*}
+    else
+      parent=$(lock_repo "$wt"); owner=$("$GH" api user -q .login)
+    fi
+    [[ -n "$parent" && -n "$owner" ]] || { say "SKIP $tag: cannot tell the original repo or your login"; continue; }
+    head="$owner:$br"; prrepo=(--repo "$parent")
+  fi
+  state=$(cd "$wt" && "$GH" pr view "$head" ${prrepo[@]+"${prrepo[@]}"} --json state -q .state 2>/dev/null || true)
   if [[ "$state" == MERGED || "$state" == CLOSED ]]; then
     say "SKIP $tag: its PR is $state — branch fresh from origin/main"; continue
   fi
 
-  vis=${AQ_VISIBILITY:-$(cd "$wt" && gh repo view --json visibility,nameWithOwner -q '.visibility + " " + .nameWithOwner' 2>/dev/null || echo UNKNOWN)}
+  vis=${AQ_VISIBILITY:-$(cd "$wt" && "$GH" repo view ${parent:+"$parent"} --json visibility,nameWithOwner -q '.visibility + " " + .nameWithOwner' 2>/dev/null || echo UNKNOWN)}
   if anytime "${vis#* }"; then action=GO; else action=$(row "${vis%% *}"); fi
 
   case "$action" in
@@ -178,6 +207,9 @@ for c in "${cands[@]}"; do
   esac
 
   if [[ "$action" == REDATE ]]; then
+    if [[ $FORK -eq 1 && $(git -C "$wt" rev-list --count "$base..HEAD" --not --remotes) -ne $n ]]; then
+      say "SKIP $tag: a commit to redate is already on a remote"; continue
+    fi
     if [[ -n "$(git -C "$wt" status --porcelain)" ]]; then say "SKIP $tag: dirty tree, cannot redate"; continue; fi
     # latest commit 3–5 min before NOW, earlier ones 10–55 min apart, none before 18:30
     t=$((NOW - 180 - RANDOM % 120)); ts=("$t")

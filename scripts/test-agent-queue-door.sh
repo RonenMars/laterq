@@ -139,6 +139,29 @@ r=$(req cancel '{"job":"'"$sj"'","chain":true}')
 check "cancel with chain takes the caller's dependents too" 'jq -e ".ok == true" <<<"$r" >/dev/null && [ -f "$T/q/cancelled/$(basename "$cj")" ]'
 
 printf '{}' >"$D/requests/not-an-id.json"
+# fork-pr: the token's allow list and review flag decide, as for any other job
+FORK='{"run":"fork-pr","only":"r/w"}'
+r=$(req queue "$FORK")
+check "a token without fork-pr in allow cannot queue it" 'jq -e ".ok == false and (.error | test(\"may not queue fork-pr\"))" <<<"$r" >/dev/null'
+pol '{"remote": {"allow": ["prompt", "fork-pr", "push-prs"], "max_budget_usd": 1, "access_client_id": "cid-remote.access"}}'
+r=$(req queue "$FORK"); fj=$(jq -r '.job // empty' <<<"$r")
+check "a token that allows fork-pr queues it, held, on that worktree" '[ -n "$fj" ] && grep -qx "# run: fork-pr" "$T/q/inbox/$fj" && grep -qx "# token: remote" "$T/q/inbox/$fj" && grep -q -- "agent-queue-fork-pr --apply --only r/w --from door" "$T/q/inbox/$fj"'
+r=$(req queue '{"run":"push-prs","only":"r/w"}'); pj=$(jq -r '.job // empty' <<<"$r")
+check "a token that allows push-prs queues it, held" '[ -n "$pj" ] && grep -q -- "agent-queue-push-prs --apply --only r/w --from door" "$T/q/inbox/$pj"'
+pol '{"remote": {"allow": ["merge-pr", "deploy"], "access_client_id": "cid-remote.access"}}'
+r=$(req queue '{"run":"merge-pr","repo":"o/r","pr":"9"}'); mgj=$(jq -r '.job // empty' <<<"$r")
+check "a token that allows merge-pr queues it, held" '[ -n "$mgj" ] && grep -q -- "agent-queue-merge-pr --repo o/r --pr 9 --from door" "$T/q/inbox/$mgj"'
+r=$(req queue '{"run":"deploy"}')
+check "the door queues no deploy, even for a token that allows it" 'jq -e ".ok == false and (.error | test(\"the door queues\"))" <<<"$r" >/dev/null'
+r=$(req queue '{"run":"fork-pr","only":"r/w","prompt":"and also this"}')
+check "a fork-pr request with a prompt is refused" 'jq -e ".ok == false" <<<"$r" >/dev/null'
+r=$(req queue '{"run":"fork-pr","only":"r/../../x"}')
+check "a fork-pr request cannot leave the worktree root" 'jq -e ".ok == false" <<<"$r" >/dev/null'
+pol '{"remote": {"allow": ["fork-pr"], "review": false, "access_client_id": "cid-remote.access"}}'
+r=$(req queue "$FORK")
+check "a token with review false queues fork-pr straight to pending" 'jq -e ".ok == true and .pile == \"pending\"" <<<"$r" >/dev/null'
+pol
+
 "$LATER" intake >/dev/null 2>&1
 check "a request whose name is not an id is dropped unanswered" '[ ! -e "$D/requests/not-an-id.json" ] && [ ! -e "$D/responses/not-an-id.json" ]'
 check "a refused request leaves an activity line without the prompt" 'jq -s -e "any(.[]; .event == \"door-refused\")" "$T/q/activity.jsonl" >/dev/null && ! grep -q "words of a stranger" "$T/q/activity.jsonl"'
@@ -195,6 +218,14 @@ dj=$(jq -r '.result.content[0].text | fromjson | .job // empty' <<<"$r" 2>/dev/n
 check "queue_job through the door lands a held job under the caller's token" '[ -n "$dj" ] && [ -f "$T/q/inbox/$dj" ] && grep -qx "# token: remote" "$T/q/inbox/$dj"'
 check "the door's answer holds no prompt text" '! grep -q "hello through" <<<"$r"'
 check "the door removes the response it read" '[ -z "$(ls "$D/responses" | grep -v "^\.")" ]'
+pol '{"remote": {"allow": ["fork-pr"], "access_client_id": "cid-remote.access"}}'
+r=$(call queue_job '{"run":"fork-pr","only":"r/w"}')
+check "queue_job through the door takes run and only, with no prompt" 'jq -e ".result.content[0].text | fromjson | .ok == true and .pile == \"inbox\"" <<<"$r" >/dev/null'
+r=$(call queue_job '{"run":"fork-pr"}'); check "queue_job with run and no only is refused" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
+pol '{"remote": {"allow": ["merge-pr"], "access_client_id": "cid-remote.access"}}'
+r=$(call queue_job '{"run":"merge-pr","repo":"o/r","pr":9}')
+check "queue_job takes a merge-pr request with a numeric pr" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
+pol
 r=$(call queue_job '{"cwd":"x"}'); check "queue_job without a prompt is refused at the door" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
 r=$(call queue_job "{\"prompt\":\"$(head -c 20000 /dev/zero | tr '\0' a)\",\"cwd\":\"$W\"}"); check "a prompt over the cap is refused at the door" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
 r=$(call move_job "{\"job\":\"$dj\",\"at\":\"2027-02-02T02:02\"}"); check "move_job goes through intake" 'jq -e ".result.content[0].text | fromjson | .ok == true and (.job | startswith(\"2027-02-02T02-02_\"))" <<<"$r" >/dev/null'

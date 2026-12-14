@@ -1,0 +1,54 @@
+#!/bin/bash
+# agent-queue-fork-pr — for a worktree of a repo you cannot push to: fork it, push the branch to the fork and open
+# the PR on the original. Dry run unless --apply.
+#
+#   agent-queue-fork-pr [--apply] (--only <repo>/<slug> | --worktree <path>) [--from <label>]
+#
+# The push rules, redate and PR are agent-queue-push-prs --fork. Its dry run goes first, so nothing is forked when
+# nothing would be pushed. Forking is `gh repo fork --remote`: origin becomes upstream and your fork becomes origin,
+# for the whole checkout the worktree belongs to. A worktree that already has an upstream remote is not forked again.
+# Exits 1 when the branch was not pushed or the PR was not opened, so a queued job lands in failed/.
+#
+# Test overrides: GH, plus those of agent-queue-push-prs.
+set -uo pipefail
+export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export GH=${GH:-/opt/homebrew/bin/gh}
+die() { echo "agent-queue-fork-pr: $*" >&2; exit 2; }
+usage="usage: agent-queue-fork-pr [--apply] (--only <repo>/<slug> | --worktree <path>) [--from <label>]"
+
+APPLY=0 sel=() from=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --apply) APPLY=1; shift ;;
+    --only | --worktree) [[ ${#sel[@]} -eq 0 ]] || die "one worktree only"; sel=("$1" "${2:-}"); shift 2 ;;
+    --from) from=(--from "${2:-}"); shift 2 ;;
+    -h | --help) echo "$usage"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+done
+[[ ${#sel[@]} -gt 0 ]] || die "$usage"
+wt=${sel[1]}
+[[ "${sel[0]}" == --only ]] && wt="${AQ_ROOT:-$HOME/dev/worktrees}/$wt"
+
+push="$(cd "$(dirname "$0")" && pwd)/agent-queue-push-prs"
+run() { "$push" --fork "${sel[@]}" ${from[@]+"${from[@]}"} "$@" 2>&1; }
+
+out=$(run); rc=$?
+echo "$out"
+[[ $rc -eq 0 ]] || exit "$rc"
+grep -q '^WOULD ' <<<"$out" || exit 1   # held, skipped or nothing to push
+[[ $APPLY -eq 1 ]] || exit 0
+
+if ! git -C "$wt" remote get-url upstream >/dev/null 2>&1; then
+  url=$(git -C "$wt" remote get-url origin) || die "no origin remote"
+  [[ "$url" =~ [:/]([^/:]+)/([^/]+)$ ]] || die "cannot tell the repo from origin"
+  me=$("$GH" api user -q .login) || die "gh cannot tell who you are"
+  [[ "${BASH_REMATCH[1]}" != "$me" ]] || die "origin is already yours and there is no upstream remote: use push-prs"
+  (cd "$wt" && "$GH" repo fork --remote) || { echo "FAIL: gh repo fork failed, nothing pushed"; exit 1; }
+  # A new fork takes a moment to answer.
+  for _ in 1 2 3 4 5 6; do git -C "$wt" ls-remote origin >/dev/null 2>&1 && break; sleep 5; done
+fi
+
+out=$(run --apply); rc=$?
+echo "$out"
+[[ $rc -eq 0 ]] && grep -q '^PUSH ' <<<"$out" && ! grep -qE '^(FAIL|SKIP|HELD) ' <<<"$out" || exit 1

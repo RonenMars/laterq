@@ -3,7 +3,7 @@ title: "Agent Queue"
 doc_type: reference
 topic: automation
 status: active
-summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file; the MCP door at later.example.com lets a Cloudflare Access service token, or the owner signed in through Access managed OAuth from claude.ai, reach later through later intake."
+summary: "A launchd-driven queue of timed shell jobs. later queues, lists, moves, and cancels jobs; --run covers scoped push-prs, fork-pr and merge-pr; --kind web-test runs a prompt with Chrome tools only; --token limits a remote caller by the policy file; the MCP door at later.example.com lets a Cloudflare Access service token, or the owner signed in through Access managed OAuth from claude.ai, reach later through later intake."
 ---
 
 # Agent queue
@@ -21,9 +21,10 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-run` | Runs due jobs in the background, one at a time per repo key, at most 3 at once |
 | `LaunchAgents/com.ronenmars.agent-queue.plist.tmpl` | Calls the runner every 60s |
 | `bin/agent-queue-push-prs` | Pushes unpushed worktree branches and opens PRs, under the repo lock (a held lock skips the branch for that run). Scope with `--only <repo>/<slug>` or `--worktree <path>` |
+| `bin/agent-queue-fork-pr` | Forks a repo you cannot push to, then hands one worktree to `push-prs --fork` (see `agent-queue-fork-pr`) |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs`) a kind task (`--kind web-test`, `--kind web-accounts`, see Job kinds) or a deploy (`--deploy <name>`, see Deploys); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs` / `--run fork-pr`) a kind task (`--kind web-test`, `--kind web-accounts`, see Job kinds) or a deploy (`--deploy <name>`, see Deploys); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the `later` skill (`skills/later/`) teaches Claude Code, Codex and Cursor the command |
 | `~/.config/laterq/policy.json` (template: `config/agent-queue/policy.example.json`) | `deploys`: the named deploy commands (see Deploys). `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
 | `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
 | `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
@@ -184,8 +185,24 @@ later --deploy site --at 21:00 --from cursor
 - `bin/agent-queue-deploy` reads the dir's repo when the job runs. A PRIVATE or INTERNAL repo, or one in `push_anytime`, has no hours. A public repo, one whose visibility `gh` cannot read, or a dir with no origin, is held 09:00-18:29 Sunday to Thursday: the job stops with exit 1, runs nothing and lands in `failed/` with "held"; queue it again for 18:30 or later.
 - The command runs in `dir` with the runner's PATH (`/opt/homebrew/bin`, `~/.local/bin`, the system dirs), so give `cmd[0]` as an absolute path when the tool lives elsewhere (an nvm global, for one). Its exit code is the job's; the activity log gets `deployed` or `failed`.
 
-`scripts/test-agent-queue-deploy.sh` (21 checks) runs it against a fake `gh`: the hold edges (Thursday 18:29 and 18:30, Sunday 08:59 and 09:00, Friday and Saturday), PRIVATE, INTERNAL, an unreadable visibility, no origin, `push_anytime`, the working dir and the exit code. `scripts/test-later-run.sh` checks the queueing (247 checks in all). A mutant check broke each new rule once (23 mutants over `later` and the deploy script): all were caught, two only after a test was added.
+`scripts/test-agent-queue-deploy.sh` (21 checks) runs it against a fake `gh`: the hold edges (Thursday 18:29 and 18:30, Sunday 08:59 and 09:00, Friday and Saturday), PRIVATE, INTERNAL, an unreadable visibility, no origin, `push_anytime`, the working dir and the exit code. `scripts/test-later-run.sh` checks the queueing (252 checks in all). A mutant check broke each new rule once (23 mutants over `later` and the deploy script): all were caught, two only after a test was added.
 Verified live 2026-12-11: a `vercel redeploy <domain> --environment production` entry, with `cmd` naming nvm's `node` and the CLI's `vc.js` by absolute path, ran from `/inbox` approval to an aliased, Ready production deployment in 82 seconds, and logged `deployed`. A redeploy rebuilds the live commit, so it never ships a stale local checkout, which `vercel deploy --prod` would.
+
+## Named commands
+
+`deploys` in the policy file takes any fixed command, not only a deploy (tests, a build, a report script):
+
+1. Add an entry to `~/.config/laterq/policy.json`, under `deploys`: a plain-word name, an absolute `dir`, and `cmd` as a list with one word per item.
+2. Queue it with `later --deploy <name> [--at HH:MM]`.
+3. Approve it in `/inbox`; it runs at its time, or at once if the time has passed.
+
+```json
+"site-tests": { "dir": "/Users/you/dev/site", "cmd": ["/bin/bash", "scripts/test.sh"] }
+```
+
+It keeps the deploy rules above: it always waits for `/inbox`, takes no arguments at queue time, is held in the push hours of the dir's repo, cannot be queued through the MCP door, and is logged as `deployed` or `failed`.
+No shell is involved, so a pipe or `&&` needs a script file that `cmd` names.
+A command that needs arguments on each run needs its own `--run` type: a `bin/agent-queue-<name>` script, a `RUNS` entry and argument checks in `bin/later`, and a test.
 
 ## `agent-queue-push-prs`
 
@@ -201,9 +218,28 @@ It then opens the PR with `gh pr create --fill-first`. It skips main/master, a b
 
 Queue it with `later --run push-prs --only <repo>/<slug> [--only ...] [--at HH:MM] [--from <who>] [--depends-on <job>]`. The job body is `agent-queue-push-prs --apply --only …`. If every selected worktree has the same GitHub origin, the job gets a `# repo: <owner/name>` header so the runner serialises it with merge jobs for that repo; the repo lock still serialises a hand-written job that has no header.
 
+## `agent-queue-fork-pr`
+
+Opens a PR to a repo you cannot push to, from one worktree of a clone of it.
+
+```bash
+later --run fork-pr --only <repo>/<slug> [--at HH:MM] [--from <who>] [--depends-on <job>] [--review]
+```
+
+`--worktree <path>` works in place of `--only`; exactly one of the two.
+The job does a `push-prs --fork` dry run first and stops with nothing forked if no push is due (held, skipped or nothing unpushed), which fails the job.
+If the clone has no `upstream` remote it runs `gh repo fork --remote`, which makes your fork `origin` and renames the original `upstream`, for the whole clone and all its worktrees.
+`push-prs --fork` then applies the usual push hours to the original repo's visibility, pushes the branch to your fork and opens `<you>:<branch>` against the original repo, titled from the branch's first commit.
+It redates only commits that are on no remote.
+An `origin` that is already yours, with no `upstream`, is refused: use `push-prs`.
+Through the MCP door it needs a token that allows `fork-pr` (see MCP door, Git scripts).
+
+`scripts/test-agent-queue-fork-pr.sh` (20 checks) runs it against two local bare repos and a fake `gh`. Not verified against GitHub.
+
 ## Install
 
-`scripts/install.sh` copies `config/agent-queue/policy.example.json` to `~/.config/laterq/policy.json` when that file is missing, renders the three plists with this checkout's path, writes them to `~/Library/LaunchAgents` and bootstraps them. Re-run it after moving the checkout.
+`scripts/install.sh` copies `config/agent-queue/policy.example.json` to `~/.config/laterq/policy.json` when that file is missing, renders the three plists with this checkout's path, writes them to `~/Library/LaunchAgents` and bootstraps them.
+It also links `skills/later`, the skill that teaches an agent the command, into the Claude Code, Codex, Cursor and Copilot skills directories that exist. Re-run it after moving the checkout.
 
 ```bash
 scripts/install.sh
@@ -220,7 +256,7 @@ The runner and the push/merge scripts source `shell/ssh-agent-init.sh` (override
 ## Merging a PR from the queue
 
 `bin/agent-queue-merge-pr --repo <owner/name> (--pr <number> | --branch <name>)` is a plain job body; queue it with `later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at HH:MM] [--from <who>] [--depends-on <job>] [--review]` (`scripts/test-later-run.sh`; the script's own tests are `scripts/test-agent-queue-merge-pr.sh` and `scripts/test-agent-queue-lock.sh`).
-`--branch` looks up the open PR for that head when the job runs and stops if there is not exactly one, so a public-repo merge can be queued before 18:30 and chained with `--depends-on` onto a `push-prs` job that will open the PR. `--run` takes a registered script name only (`RUNS` in `bin/later`: `merge-pr`, `push-prs`), no prompt and no `--cwd`; arguments are regex-checked, and a merge job file carries `# repo: <owner/name>` so the runner serialises jobs per repo. Two merges are two jobs: queue the second with `--depends-on` the first.
+`--branch` looks up the open PR for that head when the job runs and stops if there is not exactly one, so a public-repo merge can be queued before 18:30 and chained with `--depends-on` onto a `push-prs` job that will open the PR. `--run` takes a registered script name only (`RUNS` in `bin/later`: `merge-pr`, `push-prs`, `fork-pr`), no prompt and no `--cwd`; arguments are regex-checked, and a merge job file carries `# repo: <owner/name>` so the runner serialises jobs per repo. Two merges are two jobs: queue the second with `--depends-on` the first.
 `--review` (since 2026-12-09) holds a `--run` job in `inbox/` like a prompt job, so a merge or push can wait for `/inbox` approval instead of queueing being the approval; `/inbox` shows a script job's `# run:` header and its `exec` line.
 It takes `~/.agent-queue/locks/<owner>__<repo>.lock` first, so a second merge in the same repo waits (up to the CI timeout) or fails.
 It waits for CI up to `max(2 x average CI time, 10 min)`; the average comes from the last 45 days of workflow runs and is cached in `~/.agent-queue/ci-stats/<owner>__<repo>.json` for 45 days (`--print-timeout` shows the value).
@@ -270,7 +306,7 @@ The `tokens` object of `~/.config/laterq/policy.json` holds one entry per name. 
 }
 ```
 
-- `allow`: the job types the token may queue, by the name `later list` shows as `kind`: `prompt`, `merge-pr`, `push-prs`, or a kind such as `web-test`. A missing or non-list `allow` grants nothing.
+- `allow`: the job types the token may queue, by the name `later list` shows as `kind`: `prompt`, `merge-pr`, `push-prs`, `fork-pr`, or a kind such as `web-test`. A missing or non-list `allow` grants nothing.
 - `max_budget_usd`: the token's cap on `--budget`, at most the global $5; without it the global cap applies. It does not apply to `--run` jobs, which spend no model budget. A cap that is not a number or is above $5 refuses the job.
 - `access_client_id`: the Client ID of the Cloudflare Access service token that is this caller at the MCP door. An ID no entry names, or that two entries share, is refused.
 - `access_email`: the email of a person who signs in through Access (managed OAuth, see Chat clients) and is this caller at the MCP door. Matched exactly, the same refusals as `access_client_id`. An email is matched only against `access_email` and a Client ID only against `access_client_id`.
@@ -295,6 +331,12 @@ launchd (WatchPaths) ──▶ later intake ──▶ later ... --token <name> �
 ```
 
 - **Edge.** Access refuses a request without a valid service token or OAuth access token with 401 before it reaches the Mac. The app has two policies: a Service Auth (`non_identity`) rule naming the `later-remote` token, and since step 6 an Allow rule for the owner's email (see Chat clients).
+**Git scripts.** `queue_job` takes `run` instead of a prompt: `push-prs` or `fork-pr` with `only` (`<repo>/<slug>`), or `merge-pr` with `repo` and `pr` or `branch`.
+The token's entry decides: `allow` must list that script, and the job waits in `inbox/` unless the entry says `review: false`.
+The door queues no other script, so never a deploy.
+A token that allows one of these can name any worktree under `~/dev/worktrees`, private repos included, so keep its review on unless it should publish unattended.
+None of the three deletes a branch or a tag; `merge-pr` pushes a branch it rebased with `--force-with-lease`.
+
 - **Door** (`bin/agent-queue-door.mjs`, Node stdlib only). Serves `POST /mcp` only (other paths 404, other methods 405, no event stream), JSON responses, bodies up to 256 KB. Every request needs a `Cf-Access-Jwt-Assertion` that is RS256, signed by a key in the team's JWKS (`<team>/cdn-cgi/access/certs`, refetched at most once a minute), with the team as `iss`, the app's AUD in `aud`, an unexpired numeric `exp`, and either a `common_name` (the service token's Client ID) or, without one, an `email` holding an `@` (a signed-in person); anything else gets 401. A JWT with a `common_name` is judged by it alone, never by an email beside it. A door started without `AQ_TEAM_DOMAIN` and `AQ_AUD` refuses everything. A verified caller must also be named in the policy: `bin/agent-queue-door up` passes every token's `access_client_id` and `access_email` as `AQ_ALLOW`, and anyone else gets 403 (added 2026-12-11, so widening the Access policies alone exposes nothing; re-run `up` after editing the policy's tokens). Tools: `queue_job` (prompt up to 16 KB, optional `cwd`, `kind`, `at`, `depends_on`, `budget`, `review`, `from`), `list_jobs` (optional `pile`), `show_job`, `move_job`, `cancel_job`. `list_jobs` and `show_job` read `snapshot.json`; the others wait up to 20 s for intake's answer.
 - **Container** (`bin/agent-queue-door up`). `gcr.io/distroless/nodejs24-debian13:nonroot` (no shell), read-only root, all capabilities dropped, `no-new-privileges`, 128 MB, 64 pids, published on `127.0.0.1:8795` only. It mounts the script read-only and `~/.agent-queue/door` as `/queue`, and sees nothing else: no queue piles, no policy, no credentials.
 - **Intake** (`later intake`, launchd on `WatchPaths` plus every 60s). Claims each request, verifies the JWT again with the team and AUD from the policy's `access` section (a door that was broken into cannot choose a token), maps the caller to exactly one `tokens` entry (a Client ID by `access_client_id`, an email by `access_email`; a Client ID never holds an `@`), and runs `later` with that `--token` last, so a field cannot swap it. Arguments must be strings or booleans; the prompt goes after `--`. A queue request without `budget` gets the token's cap when it is under the $2 default. The answer is `{ok, job, pile}` or `{ok: false, error}` with later's own refusal; a refusal is logged as a `door-refused` activity event. Intake also deletes answers older than a day and rewrites `snapshot.json` (the `later list` output, no prompt text).
@@ -335,7 +377,7 @@ With OAuth on, Access answers non-browser clients with 401 instead of a redirect
 
 ### Verified and not
 
-`scripts/test-agent-queue-door.sh` (80 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, the door's allow list (a valid token for an unnamed Client ID or email, or a prefix of a named one, gets 403, and an empty list refuses everyone), and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce; the allow list added four mutants, three killed, and the survivor deleted an empty-name filter that `verify` makes unreachable. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Connector live on 2026-12-11: claude.ai added it as a custom connector with OAuth detected and automatic client registration (DCR), the owner signed in through Access, and a chat's `queue_job` put a job in `inbox/` with `# token: chat` and `# budget-usd: 0.5` (then cancelled). Not yet checked: whether the connector shows in the mobile apps.
+`scripts/test-agent-queue-door.sh` (91 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, the door's allow list (a valid token for an unnamed Client ID or email, or a prefix of a named one, gets 403, and an empty list refuses everyone), and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce; the allow list added four mutants, three killed, and the survivor deleted an empty-name filter that `verify` makes unreachable. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Connector live on 2026-12-11: claude.ai added it as a custom connector with OAuth detected and automatic client registration (DCR), the owner signed in through Access, and a chat's `queue_job` put a job in `inbox/` with `# token: chat` and `# budget-usd: 0.5` (then cancelled). Not yet checked: whether the connector shows in the mobile apps.
 
 ## Activity log and daily report
 

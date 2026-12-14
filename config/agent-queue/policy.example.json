@@ -78,6 +78,13 @@
         "deploy",
         "--prod"
       ]
+    },
+    "site-tests": {
+      "dir": "/path/to/checkout",
+      "cmd": [
+        "/bin/bash",
+        "scripts/test.sh"
+      ]
     }
   }
 }
