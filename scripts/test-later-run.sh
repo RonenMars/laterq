@@ -43,6 +43,13 @@ check "push-prs job is scoped and applies" 'grep -qx "exec /x/bin/agent-queue-pu
 check "push-prs job has no repo key without an origin" '! grep -q "^# repo:" $jobp'
 jobw=$("$LATER" --run push-prs --worktree "$T/root/r/w" --from cursor); rc=$?
 check "push-prs --worktree queues" '[ $rc = 0 ] && grep -q -- "--worktree" $jobw && grep -q -- "--apply" $jobw'
+check "fork-pr without a worktree is refused" 'fails --run fork-pr'
+check "fork-pr with two worktrees is refused" 'fails --run fork-pr --only r/w --worktree "$T/root/r/w"'
+check "fork-pr with --repo is refused" 'fails --run fork-pr --repo o/r --only r/w'
+jobf=$("$LATER" --run fork-pr --only r/w --from codex --at 21:15); rc=$?
+check "fork-pr queues" '[ $rc = 0 ] && [ -f "$jobf" ]'
+check "fork-pr job is scoped and applies" 'grep -qx "exec /x/bin/agent-queue-fork-pr --apply --only r/w --from codex" $jobf && grep -qx "# run: fork-pr" $jobf'
+rm -f "$jobf"
 check "a prompt with --run is refused" 'fails --run merge-pr --repo o/r --pr 7 "do it"'
 check "--cwd with --run is refused" 'fails --run merge-pr --repo o/r --pr 7 --cwd $T/root/r/w'
 jr=$("$LATER" --run merge-pr --repo o/r --pr 7 --review 2>"$T/err"); rc=$?

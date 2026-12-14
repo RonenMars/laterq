@@ -5,6 +5,7 @@
 #   later --token <name> ...   any of the forms above or below, as a remote caller (see TOKENS below)
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
+#   later --run fork-pr (--only <repo>/<slug> | --worktree <path>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
 #   later list [--pile pending|inbox|running|done|failed]
@@ -40,7 +41,7 @@ ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
-RUNS='merge-pr push-prs deploy'   # script registry for --run: name -> bin/agent-queue-<name>
+RUNS='merge-pr push-prs fork-pr deploy'   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
 POLICY="${AQ_POLICY:-$HOME/.config/laterq/policy.json}"   # kinds (browser, hosts, tools) and tokens (allow, cap, review)
 token=
@@ -53,6 +54,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
+  later --run fork-pr (--only <repo>/<slug> | --worktree <path>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --kind web-test [--at ...] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --deploy <name> [--at ...] [--from <who>] [--depends-on <job>]
   later list [--pile pending|inbox|running|done|failed]
@@ -60,7 +62,7 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
   later cancel <job> [--chain] [--token <name>]
 
 --token <name> queues, moves or cancels as a remote caller: the policy file's entry for the name says which job types
-(prompt, merge-pr, push-prs, a kind) it may queue and its budget cap; its jobs wait in inbox/ unless the entry says
+(prompt, merge-pr, push-prs, fork-pr, a kind) it may queue and its budget cap; its jobs wait in inbox/ unless the entry says
 review: false; move and cancel take only its own jobs. No --token: a local caller.
 --cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
 --kind takes a prompt and no --cwd: web-test works in the one Chrome browser the kinds file names, on localhost pages only.
@@ -391,6 +393,10 @@ elif [[ -n "$run" ]]; then
       [[ -z "$repo$pr$branch" ]] || die "push-prs takes --only/--worktree, not --repo/--pr/--branch"
       [[ ${#onlys[@]} -gt 0 || ${#wts[@]} -gt 0 ]] || die "push-prs needs --only or --worktree"
       ;;
+    fork-pr)
+      [[ -z "$repo$pr$branch" ]] || die "fork-pr takes --only/--worktree, not --repo/--pr/--branch"
+      [[ $((${#onlys[@]} + ${#wts[@]})) -eq 1 ]] || die "fork-pr needs exactly one --only or --worktree"
+      ;;
     deploy)
       [[ -z "$repo$pr$branch" && ${#onlys[@]} -eq 0 && ${#wts[@]} -eq 0 ]] || die "a deploy takes only --deploy <name>"
       [[ "$deploy" =~ ^[A-Za-z0-9._-]+$ ]] || die "a deploy needs --deploy <name>, a plain word"
@@ -432,7 +438,7 @@ elif [[ -z "$run" ]]; then
   [[ "$dir" == "$root"/* && "$dir" != *$'\n'* ]] || die "--cwd must be inside $root"
   # the path goes into the job's Read() and Edit() rules, so no character that could end a rule and start another
   [[ "$dir" =~ ^[A-Za-z0-9._/@+-]+$ ]] || die "--cwd path may hold only letters, digits and ._/@+-"
-elif [[ "$run" == push-prs ]]; then
+elif [[ "$run" == push-prs || "$run" == fork-pr ]]; then
   wts_canon=(); origins=()
   if [[ ${#onlys[@]} -gt 0 ]]; then
     for o in "${onlys[@]}"; do
@@ -465,7 +471,7 @@ if [[ -n "$run" ]]; then
   case "$run" in
     merge-pr) prompt="$run $repo ${pr:-$branch}" ;;
     deploy) prompt="deploy $deploy"; repo=$(github_repo_of "$ddir") || repo= ;;
-    push-prs)
+    push-prs|fork-pr)
       prompt=$run
       [[ ${#onlys[@]} -gt 0 ]] && prompt="$prompt ${onlys[*]}"
       [[ ${#wts[@]} -gt 0 ]] && prompt="$prompt ${wts[*]}"
@@ -484,8 +490,8 @@ if [[ -n "$run" ]]; then
       if [[ -n "$pr" ]]; then body+=(--pr "$pr"); else body+=(--branch "$branch"); fi
       body+=(--from "$from")
       ;;
-    push-prs)
-      body=(exec "$BIN/agent-queue-push-prs" --apply)
+    push-prs|fork-pr)
+      body=(exec "$BIN/agent-queue-$run" --apply)
       if [[ ${#onlys[@]} -gt 0 ]]; then for o in "${onlys[@]}"; do body+=(--only "$o"); done; fi
       if [[ ${#wts_canon[@]} -gt 0 ]]; then for w in "${wts_canon[@]}"; do body+=(--worktree "$w"); done; fi
       body+=(--from "$from")
