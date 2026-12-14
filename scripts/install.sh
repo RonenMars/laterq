@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — install the later queue from this checkout: a policy file to edit and the three LaunchAgents.
+# install.sh — install the later queue from this checkout: a policy file to edit, the three LaunchAgents and the later skill.
 # Re-run after moving the checkout. The MCP door is separate: bin/agent-queue-door up (docker).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,5 +12,9 @@ for t in "$ROOT"/LaunchAgents/*.plist.tmpl; do
   rm -f "$out"   # an older install linked these, so never write through the link
   sed -e "s|__LATERQ__|$ROOT|g" -e "s|__HOME__|$HOME|g" "$t" >"$out"
   launchctl bootstrap "gui/$(id -u)" "$out"
+done
+# the `later` skill, for each agent that has a skills dir
+for d in "$HOME"/{.claude,.codex,.cursor,.copilot}/skills; do
+  if [ -d "$d" ]; then ln -sfn "$ROOT/skills/later" "$d/later"; fi
 done
 echo "installed from $ROOT; edit $CONF/policy.json"

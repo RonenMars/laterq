@@ -24,7 +24,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `bin/agent-queue-fork-pr` | Forks a repo you cannot push to, then hands one worktree to `push-prs --fork` (see `agent-queue-fork-pr`) |
 | `bin/agent-queue-lock` | Per-repo lock (`take`, `release`, `status`) for anything that merges, rebases or pushes in a repo; a dead owner's lock is replaced |
 | `bin/agent-queue-merge-pr` | Merges one PR: checks it is yours, open and not a draft, applies the push hours, rebases a BEHIND branch in its worktree and pushes with a lease on the PR head, waits for CI, squash-merges, verifies the merge and CI on the base branch; design in `agent-queue-merge-design.md` |
-| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs` / `--run fork-pr`) a kind task (`--kind web-test`, `--kind web-accounts`, see Job kinds) or a deploy (`--deploy <name>`, see Deploys); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the shared `later` skill teaches Claude Code, Codex and Cursor the command |
+| `bin/later` | Queues a Claude Code prompt task (`--cwd` inside `~/dev/worktrees`), a registered script (`--run merge-pr` / `--run push-prs` / `--run fork-pr`) a kind task (`--kind web-test`, `--kind web-accounts`, see Job kinds) or a deploy (`--deploy <name>`, see Deploys); `--review` holds a job, prompt or `--run`, in `inbox/` for `/inbox`; `later list`, `later move` and `later cancel [--chain]` are the operator surface; `--token <name>` queues, moves or cancels as a remote caller (see Tokens); the `later` skill (`skills/later/`) teaches Claude Code, Codex and Cursor the command |
 | `~/.config/laterq/policy.json` (template: `config/agent-queue/policy.example.json`) | `deploys`: the named deploy commands (see Deploys). `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
 | `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
 | `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
@@ -238,7 +238,8 @@ The MCP door does not queue it: its `queue_job` takes prompts and kinds only.
 
 ## Install
 
-`scripts/install.sh` copies `config/agent-queue/policy.example.json` to `~/.config/laterq/policy.json` when that file is missing, renders the three plists with this checkout's path, writes them to `~/Library/LaunchAgents` and bootstraps them. Re-run it after moving the checkout.
+`scripts/install.sh` copies `config/agent-queue/policy.example.json` to `~/.config/laterq/policy.json` when that file is missing, renders the three plists with this checkout's path, writes them to `~/Library/LaunchAgents` and bootstraps them.
+It also links `skills/later`, the skill that teaches an agent the command, into the Claude Code, Codex, Cursor and Copilot skills directories that exist. Re-run it after moving the checkout.
 
 ```bash
 scripts/install.sh
