@@ -239,6 +239,13 @@ r=$(call queue_job '{"run":"tag","only":"r/w","tag":"v1"}')
 check "queue_job passes the tag" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
 r=$(call queue_job '{"run":"revert","only":"r/w","commit":"abc1234"}')
 check "queue_job passes the commit" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
+pol '{"remote": {"allow": ["edit-pr", "status"], "access_client_id": "cid-remote.access"}}'
+r=$(call queue_job '{"run":"edit-pr","repo":"o/r","pr":9,"message":"fix: t\n\nbody"}')
+check "queue_job takes a PR action with its message" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
+r=$(call queue_job '{"run":"status"}')
+check "queue_job takes status with no only" 'jq -e ".result.content[0].text | fromjson | .ok == true" <<<"$r" >/dev/null'
+r=$(call queue_job '{"run":"rerun-ci","repo":"o/r","pr":9}')
+check "an unlisted new action is refused" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
 pol
 r=$(call queue_job '{"cwd":"x"}'); check "queue_job without a prompt is refused at the door" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'
 r=$(call queue_job "{\"prompt\":\"$(head -c 20000 /dev/zero | tr '\0' a)\",\"cwd\":\"$W\"}"); check "a prompt over the cap is refused at the door" 'jq -e ".result.isError == true" <<<"$r" >/dev/null'

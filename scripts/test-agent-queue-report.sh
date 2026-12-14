@@ -80,5 +80,13 @@ echo "SENT m2" > "$T/reply"; rm -f "$T/rc"
 "$REPORT"
 check "the retry reports the same job" '[ ! "$(cat $T/q/reports/last)" \< "$T0" ] && prompt | grep -q "Job a for"'
 
+# --send: one report from stdin, the marker stays
+fresh
+echo "- r/x on feat/x: 1 unpushed" | "$REPORT" --send "Agent queue status"; rc=$?
+check "--send mails stdin under its subject and leaves the marker" '[ $rc = 0 ] && prompt | grep -qx "Subject: Agent queue status" && prompt | grep -qx -- "- r/x on feat/x: 1 unpushed" && prompt | grep -qx "To: me@example.com" && [ "$(cat $T/q/reports/last)" = 2019-12-31T00:00:00 ]'
+echo FAILED > "$T/reply"
+echo "- a" | "$REPORT" --send "S"; rc=$?
+check "--send that was not sent exits 1 and saves the body" '[ $rc = 1 ] && grep -qx -- "- a" $T/q/reports/*.md && [ -s $T/notes ]'
+
 echo "agent-queue-report: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

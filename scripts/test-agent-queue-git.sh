@@ -18,13 +18,17 @@ cat >"$T/gh" <<'EOF'
 echo "$*" >>"$GHLOG"
 case "$1 $2" in
   "api user") echo me ;;
-  "pr view") echo "${PR_VIEW:-me OPEN}" ;;
-  "pr close") ;;
+  "pr view") if [[ "$*" == *headRefOid* ]]; then echo abc123; else echo "${PR_VIEW:-me OPEN}"; fi ;;
+  "pr close" | "pr edit" | "pr comment" | "pr ready" | "pr reopen" | "run rerun") ;;
+  "run list") echo "${RUNS_JSON:-[]}" ;;
   "pr list") if [[ "$*" == *--base* ]]; then echo "${BASE_PRS:-0}"; else echo "${PR_LIST:-[]}"; fi ;;
   *) exit 1 ;;
 esac
 EOF
 chmod +x "$T/gh"
+# mailer stub: keeps the arguments and the body; MAIL_RC fails it
+printf '#!/bin/bash\necho "$*" >"$T/mail.args"; cat >"$T/mail"; exit "${MAIL_RC:-0}"\n' >"$T/mailer"; chmod +x "$T/mailer"
+export AQ_MAILER=$T/mailer
 
 # reset: upstream o/r, its main checkout, and a worktree r/x on feat/x with one commit
 reset() {
@@ -163,6 +167,46 @@ $G -C "$W" push -q origin HEAD:master HEAD:trunk
 PR_LIST=$done_pr run delete-branch --repo o/r --branch master; check "master stays, default or not" '[ $rc = 1 ] && remote_has refs/heads/master'
 $G -C "$T/o/r.git" symbolic-ref HEAD refs/heads/trunk
 PR_LIST=$done_pr run delete-branch --repo o/r --branch trunk; check "a default branch of any name stays" '[ $rc = 1 ] && remote_has refs/heads/trunk'
+
+# PR upkeep and CI
+reset; : >"$GHLOG"
+run edit-pr --repo o/r --pr 4 --message "fix: new title"
+check "edit-pr changes the title only when there is no body" '[ $rc = 0 ] && grep -qx "pr edit 4 --repo o/r --title fix: new title" "$GHLOG"'
+: >"$GHLOG"; run edit-pr --repo o/r --pr 4 --message "fix: t"$'\n\n'"the body"
+check "edit-pr takes the rest of the message as the body" '[ $rc = 0 ] && grep -qx "pr edit 4 --repo o/r --title fix: t --body the body" "$GHLOG"'
+run edit-pr --repo o/r --pr 4 --message "new title"; check "edit-pr needs a conventional title" '[ $rc = 2 ]'
+: >"$GHLOG"; PR_VIEW="them OPEN" run edit-pr --repo o/r --pr 4 --message "fix: t"
+check "another author's PR is not edited" '[ $rc = 1 ] && ! grep -q "pr edit" "$GHLOG"'
+run comment-pr --repo me/r --pr 4 --message "rebased"
+check "comment-pr comments on your PR in your repo" '[ $rc = 0 ] && grep -qx "pr comment 4 --repo me/r --body rebased" "$GHLOG"'
+: >"$GHLOG"; run comment-pr --repo o/r --pr 4 --message "hi"
+check "no comment in a repo you do not own" '[ $rc = 1 ] && ! grep -q "pr comment" "$GHLOG"'
+run comment-pr --repo me/r --pr 4; check "comment-pr needs a message" '[ $rc = 2 ]'
+run draft-pr --repo o/r --pr 4; check "draft-pr marks a draft" '[ $rc = 0 ] && grep -qx "pr ready 4 --repo o/r --undo" "$GHLOG"'
+run ready-pr --repo o/r --pr 4; check "ready-pr marks ready" '[ $rc = 0 ] && grep -qx "pr ready 4 --repo o/r" "$GHLOG"'
+: >"$GHLOG"; run reopen-pr --repo o/r --pr 4; check "an open PR is not reopened" '[ $rc = 1 ] && ! grep -q "pr reopen" "$GHLOG"'
+PR_VIEW="me CLOSED" run reopen-pr --repo o/r --pr 4; check "your closed PR is reopened" '[ $rc = 0 ] && grep -qx "pr reopen 4 --repo o/r" "$GHLOG"'
+: >"$GHLOG"; PR_VIEW="me MERGED" run ready-pr --repo o/r --pr 4; check "a merged PR is left alone" '[ $rc = 1 ] && ! grep -q "pr ready" "$GHLOG"'
+RUNS_JSON='[{"databaseId":11},{"databaseId":12}]' run rerun-ci --repo o/r --pr 4
+check "rerun-ci reruns the failed pull_request runs of the head" '[ $rc = 0 ] && grep -q "^run list --repo o/r --commit abc123 --event pull_request --status failure " "$GHLOG" && grep -qx "run rerun 11 --repo o/r --failed" "$GHLOG" && grep -qx "run rerun 12 --repo o/r --failed" "$GHLOG"'
+run rerun-ci --repo o/r --pr 4; check "rerun-ci with nothing failed says so" '[ $rc = 1 ]'
+: >"$GHLOG"; AQ_VISIBILITY=PUBLIC AQ_NOW=$(at 10:00) run ready-pr --repo o/r --pr 4
+check "the hold blocks PR upkeep on a public repo" '[ $rc = 1 ] && ! grep -q "pr ready" "$GHLOG"'
+
+# status
+reset; echo d >>"$W/f"
+PR_LIST='[{"number":4,"title":"feat: x","isDraft":true,"statusCheckRollup":[{"conclusion":"FAILURE"}]},{"number":5,"title":"fix: y","isDraft":false,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":""}]}]' run status
+check "status lists unpushed and uncommitted work" '[ $rc = 0 ] && echo "$out" | grep -qx "r/x on feat/x: 1 unpushed, 1 uncommitted"'
+check "status lists your open PRs with their CI" 'echo "$out" | grep -qx "o/r#4 draft, CI failing: feat: x" && echo "$out" | grep -qx "o/r#5 CI pending: fix: y"'
+check "status mails the report, PRs as links without their titles" 'grep -qx -- "--send Agent queue status" "$T/mail.args" && grep -qx -- "- r/x on feat/x: 1 unpushed, 1 uncommitted" "$T/mail" && grep -qx -- "- https://github.com/o/r/pull/4 draft, CI failing" "$T/mail" && ! grep -q "feat: x\|fix: y" "$T/mail"'
+echo '{"status_mail_skip":["O"]}' >"$T/policy.json"
+PR_LIST='[{"number":4,"title":"t","isDraft":false,"statusCheckRollup":[]}]' AQ_POLICY=$T/policy.json run status
+check "a skipped owner stays in the log and out of the mail" '[ $rc = 0 ] && echo "$out" | grep -q "^o/r#4" && ! grep -q "o/r\|r/x" "$T/mail" && grep -q "1 repo left out" "$T/mail"'
+echo 'not json' >"$T/policy.json"; rm -f "$T/mail"
+AQ_POLICY=$T/policy.json run status; check "an unreadable policy mails nothing" '[ $rc = 1 ] && [ ! -e "$T/mail" ]'
+MAIL_RC=1 run status; check "a mail that was not sent fails the job" '[ $rc = 1 ]'
+AQ_VISIBILITY=PUBLIC AQ_NOW=$(at 10:00) run status --only r/x; check "status reads during the hold" '[ $rc = 0 ]'
+run status --only r/none; check "status of a missing worktree fails" '[ $rc = 1 ]'
 
 echo "git actions: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

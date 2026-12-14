@@ -12,6 +12,9 @@
 # even a hostile line can at worst change the body of a mail to that one address.
 # Design: docs/tools/agent-queue-merge-design.md.
 #
+# `agent-queue-report --send <subject>` mails stdin instead, the same way, and leaves reports/last alone
+# (`agent-queue-git status` uses it).
+#
 # Test overrides: AGENT_QUEUE_DIR, AGENT_QUEUE_NOTIFY, AQ_CLAUDE, AQ_REPORT_TO.
 # ponytail: a job that finishes in the second between "now" and the next report may be missed or doubled
 # at the boundary; ts has one-second resolution.
@@ -33,6 +36,30 @@ notify() {
 
 [[ -n "$TO" ]] || { echo "agent-queue-report: no recipient (set AQ_REPORT_TO)" >&2; exit 1; }
 mkdir -p "$Q/reports"
+
+# send <subject> <body>: 0 once mailed; else the body is saved and a notification raised.
+send() {
+  local prompt out rc f
+  prompt="Send one email with the Gmail connector (load mcp__claude_ai_Gmail__send_message with ToolSearch first).
+To: $TO
+Subject: $1
+Send an HTML body with inline CSS (a heading, then each bullet as a list item) and a plain-text twin with no Markdown.
+Use exactly the text between the markers, bullet for bullet, and add nothing.
+----- BEGIN -----
+$2
+----- END -----
+When the send tool returns a message id, reply with exactly: SENT <message id>
+If anything fails, reply with one line starting with FAILED."
+  out=$("$CLAUDE" -p "$prompt" --allowedTools "$TOOLS" --permission-mode dontAsk --max-budget-usd "$BUDGET" </dev/null 2>&1); rc=$?
+  [[ $rc -eq 0 && "$out" == SENT* ]] && return
+  f="$Q/reports/$(date +%F_%H%M).md"
+  printf '%s\n' "$2" > "$f"
+  notify "the queue report was not sent — saved to $f"
+  return 1
+}
+
+if [[ "${1:-}" == --send ]]; then send "${2:-Agent queue report}" "$(cat)"; exit; fi
+
 now=$(date +%Y-%m-%dT%H:%M:%S)
 since=$(cat "$Q/reports/last" 2>/dev/null || date -v-24H +%Y-%m-%dT%H:%M:%S)
 
@@ -59,23 +86,5 @@ header="Agent queue report: $nd done, $nf failed"
 list=$(cut -f2- <<<"$bullets" | sed 's/^/- /')
 body="$header"$'\n\n'"$list"
 
-prompt="Send one email with the Gmail connector (load mcp__claude_ai_Gmail__send_message with ToolSearch first).
-To: $TO
-Subject: Agent queue report $(date +%F) $(date +%H:%M) - $nd done, $nf failed
-Send an HTML body with inline CSS (a heading, then each bullet as a list item) and a plain-text twin with no Markdown.
-Use exactly the text between the markers, bullet for bullet, and add nothing.
------ BEGIN -----
-$body
------ END -----
-When the send tool returns a message id, reply with exactly: SENT <message id>
-If anything fails, reply with one line starting with FAILED."
-
-out=$("$CLAUDE" -p "$prompt" --allowedTools "$TOOLS" --permission-mode dontAsk --max-budget-usd "$BUDGET" </dev/null 2>&1); rc=$?
-if [[ $rc -eq 0 && "$out" == SENT* ]]; then
-  echo "$now" > "$Q/reports/last"
-  exit 0
-fi
-f="$Q/reports/$(date +%F_%H%M).md"
-printf '%s\n' "$body" > "$f"
-notify "the queue report was not sent — saved to $f"
-exit 1
+send "Agent queue report $(date +%F) $(date +%H:%M) - $nd done, $nf failed" "$body" || exit 1
+echo "$now" > "$Q/reports/last"

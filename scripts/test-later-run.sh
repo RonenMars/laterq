@@ -472,5 +472,12 @@ check "a token's script job commits without running the repo's hooks" '[ $rc = 0
 run_commit; rc=$?
 check "a job queued without a token still runs the repo's hooks" '[ $rc = 0 ] && [ -e $T/hook-ran ]'
 
+pol
+job=$("$LATER" --run status 2>/dev/null); rc=$?
+check "status queues with no --only" '[ $rc = 0 ] && grep -qx "exec /x/bin/agent-queue-git status --from unknown" "$job"'
+job=$("$LATER" --run rerun-ci --repo o/r --pr 3 2>/dev/null)
+check "a PR action queues with --repo and --pr" 'grep -qx "exec /x/bin/agent-queue-git rerun-ci --repo o/r --pr 3 --from unknown" "$job" && grep -qx "# repo: o/r" "$job"'
+check "a PR action takes no --only, and status no --repo" 'fails --run edit-pr --only r/w --message "fix: a" && fails --run status --repo o/r'
+
 echo "later --run: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

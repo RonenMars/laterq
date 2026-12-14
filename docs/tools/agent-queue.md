@@ -252,15 +252,24 @@ Through the MCP door it needs a token that allows `fork-pr` (see MCP door, Git s
 | `tag` | `--only --tag` | Tags a `HEAD` that is already pushed and pushes the tag; a tag can start a release in some repos |
 | `close-pr` | `--repo --pr` | Closes your own open PR and keeps its branch |
 | `delete-branch` | `--repo --branch` | Deletes a remote branch whose exact tip is the head of a merged or closed PR of that repo |
+| `edit-pr` | `--repo --pr --message` | Sets your PR's title to the message's first line and, when there is more, its body to the rest |
+| `comment-pr` | `--repo --pr --message` | Comments on your PR in a repo you own |
+| `draft-pr`, `ready-pr` | `--repo --pr` | Marks your open PR a draft, or ready for review |
+| `reopen-pr` | `--repo --pr` | Reopens your closed PR |
+| `rerun-ci` | `--repo --pr` | Reruns the failed `pull_request` workflow runs of your open PR's head, never a push or deploy workflow |
+| `status` | `[--only]` | Read only: worktrees with unpushed or uncommitted work, as of the last fetch, and your open PRs with their CI, logged and emailed to you |
 
 `--only` is `<repo>/<slug>` under `~/dev/worktrees`; `commit`, `amend`, `revert`, `cherry-pick` and `sync` refuse a branch that is `main`, `master` or the default.
 Nothing here removes work that exists nowhere else: there is no force push, reset, worktree removal or local branch or tag deletion.
 A conflict aborts and leaves the worktree as it was, and `sync`, `revert` and `cherry-pick` refuse a dirty one.
 `delete-branch` also refuses the default branch and a branch that an open PR uses as head or base, and its delete fails if the branch moved after the checks; the job log names the old tip.
-`tag`, `close-pr` and `delete-branch` keep the push hours.
+`tag`, `delete-branch`, `rerun-ci` and every `-pr` action keep the push hours.
+The `status` report is written to the job's log on the Mac (`~/.agent-queue/logs/`), which the door does not serve, and mailed to you through `agent-queue-report --send`.
+The mail links each PR without its title.
+Repos whose owner is in the policy's `status_mail_skip` stay in the log only, and the mail says how many were left out; an unreadable policy mails nothing.
 A token needs the action's name in `allow`.
 
-`scripts/test-agent-queue-git.sh` (44 checks) runs them against local bare repos and a fake `gh`. Not verified against GitHub.
+`scripts/test-agent-queue-git.sh` (67 checks) runs them against local bare repos and a fake `gh`. Not verified against GitHub.
 
 ## Install
 
@@ -405,7 +414,7 @@ With OAuth on, Access answers non-browser clients with 401 instead of a redirect
 
 ### Verified and not
 
-`scripts/test-agent-queue-door.sh` (97 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, the door's allow list (a valid token for an unnamed Client ID or email, or a prefix of a named one, gets 403, and an empty list refuses everyone), and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce; the allow list added four mutants, three killed, and the survivor deleted an empty-name filter that `verify` makes unreachable. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Connector live on 2026-12-11: claude.ai added it as a custom connector with OAuth detected and automatic client registration (DCR), the owner signed in through Access, and a chat's `queue_job` put a job in `inbox/` with `# token: chat` and `# budget-usd: 0.5` (then cancelled). Not yet checked: whether the connector shows in the mobile apps.
+`scripts/test-agent-queue-door.sh` (100 checks) signs JWTs with a test key: forged, expired, other team or AUD, no `exp`, `alg: none` or another algorithm, unknown `kid`, a person's token mapped by `access_email` and refused when unmapped, without an `@`, not a string, beside a service token, or matching only an `access_client_id`, an unmapped or shared Client ID, field and option injection, budget and kind refusals, review holding, move and cancel of own and other tokens' jobs, the door's allow list (a valid token for an unnamed Client ID or email, or a prefix of a named one, gets 403, and an empty list refuses everyone), and the door's HTTP surface. Mutant check: 40 mutants; the six that survived led to three new tests and to deleting three guards that `verify` or `later` already enforce; the allow list added four mutants, three killed, and the survivor deleted an empty-name filter that `verify` makes unreachable. Live on 2026-12-11: the edge answers 401 without the service token; with it, `initialize` and `tools/list` answer through the tunnel, `queue_job` put a job in `inbox/` with `# token: remote` and `# budget-usd: 1`, `cancel_job` moved it to `cancelled/`, and a `cwd` outside a worktree came back as later's own refusal. Step 6 live on 2026-12-11: the edge answers 401 with `resource_metadata`, the protected-resource metadata names `https://later.example.com/mcp`, the authorization-server metadata lists a registration endpoint and S256, and the service token still lists tools. Connector live on 2026-12-11: claude.ai added it as a custom connector with OAuth detected and automatic client registration (DCR), the owner signed in through Access, and a chat's `queue_job` put a job in `inbox/` with `# token: chat` and `# budget-usd: 0.5` (then cancelled). Not yet checked: whether the connector shows in the mobile apps.
 
 ## Activity log and daily report
 
@@ -420,4 +429,5 @@ It builds one sentence per finished job and push since `reports/last`, then has 
 No finished job, no email.
 If the send fails it saves `reports/<date>_<HHMM>.md`, raises a notification and keeps `reports/last`, so the next report covers the same jobs.
 The recipient is `AQ_REPORT_TO`, else the global git email.
+`--send <subject>` mails stdin the same way and leaves `reports/last` alone; `agent-queue-git status` uses it.
 Tests: `scripts/test-agent-queue-log.sh`, `scripts/test-agent-queue-report.sh`.
