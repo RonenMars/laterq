@@ -2,24 +2,46 @@
 // agent-queue-web — a read-only web page of the later queue, for the owner on this Mac.
 //
 //   agent-queue-web.mjs    serves http://127.0.0.1:$AQ_WEB_PORT (default 8796): GET / is the page, GET /jobs is
-//                          `later list` as {generated_at, jobs: [...]}, the same shape as the MCP door's list_jobs
+//                          `later list` as {generated_at, jobs: [...]}, the same shape as the MCP door's list_jobs;
+//                          GET /log?job=<name> is the last 64 KiB of that job's output, $AGENT_QUEUE_DIR/logs/<name>.log
 //
 // It listens on 127.0.0.1 only and answers only requests whose Host is 127.0.0.1 or localhost on its port, so another
 // site cannot read the queue through DNS rebinding. It never queues, moves or cancels, and prompt text never appears,
-// because `later list` does not print it. Env: AQ_WEB_PORT; LATER (the later script, default bin/later beside this file).
+// because `later list` does not print it; a log holds what the job printed. Env: AQ_WEB_PORT, AGENT_QUEUE_DIR;
+// LATER (the later script, default bin/later beside this file).
 import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.AQ_WEB_PORT || 8796);
 const LATER = process.env.LATER || path.join(path.dirname(fileURLToPath(import.meta.url)), 'later');
+const LOGS = path.join(process.env.AGENT_QUEUE_DIR || path.join(os.homedir(), '.agent-queue'), 'logs');
+const LOG_TAIL = 64 * 1024;
 const HOSTS = [`127.0.0.1:${PORT}`, `localhost:${PORT}`];
 
 const stamp = (d = new Date()) => {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 };
+
+// A job name has no slash, so the path cannot leave logs/.
+async function sendLog(res, job) {
+  if (!/^[\w.-]+\.job$/.test(job || '')) return send(res, 400, 'text/plain', 'bad job name\n');
+  let fh;
+  try {
+    fh = await fs.open(path.join(LOGS, job.slice(0, -4) + '.log'));
+    const { size } = await fh.stat(), n = Math.min(size, LOG_TAIL), buf = Buffer.alloc(n);
+    await fh.read(buf, 0, n, size - n);
+    send(res, 200, 'text/plain; charset=utf-8', (size > n ? `[earlier output cut: showing the last ${n} of ${size} bytes]\n` : '') + buf.toString('utf8'));
+  } catch (e) {
+    send(res, e.code === 'ENOENT' ? 404 : 500, 'text/plain', e.code === 'ENOENT' ? 'no log\n' : `cannot read the log: ${e.message}\n`);
+  } finally {
+    await fh?.close();
+  }
+}
 
 function send(res, code, type, body) {
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
@@ -31,6 +53,8 @@ http
     if (!HOSTS.includes(req.headers.host)) return send(res, 403, 'text/plain', 'forbidden host\n');
     if (req.method !== 'GET') return send(res, 405, 'text/plain', 'GET only\n');
     if (req.url === '/') return send(res, 200, 'text/html; charset=utf-8', PAGE);
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/log') return sendLog(res, url.searchParams.get('job'));
     if (req.url !== '/jobs') return send(res, 404, 'text/plain', 'not found\n');
     execFile(LATER, ['list'], { timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }, (err, out, errOut) => {
       if (err) return send(res, 500, 'application/json', JSON.stringify({ error: (errOut || err.message).trim() }));
@@ -81,6 +105,7 @@ summary::-webkit-details-marker{display:none}
 .w{display:block;font-size:13px;margin-top:4px;color:var(--teal);overflow-wrap:anywhere}.w.x{color:var(--bad)}
 dl{margin:0;padding:0 12px 12px;font-size:13px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px}
 dt{color:var(--mute)}dd{margin:0;overflow-wrap:anywhere}
+.log{margin:0 12px 12px;padding:10px;max-height:320px;overflow:auto;background:var(--bg);border:1px solid var(--rule);border-radius:4px;font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:900px){#board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){#board{grid-template-columns:minmax(0,1fr)}#counts div{padding-inline:6px}}
 </style>
@@ -97,6 +122,7 @@ const short=n=>String(n||"").replace(/^\\d{4}-\\d\\d-\\d\\dT\\d\\d-\\d\\d_/,"").
 const MON=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const when=s=>{const m=String(s||"").match(/^(\\d{4})-(\\d\\d)-(\\d\\d)T(\\d\\d)[-:](\\d\\d)/);return m?MON[+m[2]-1]+" "+(+m[3])+", "+m[4]+":"+m[5]:String(s||"")};
 let jobs=null;
+const opened=new Set(),logs=new Map();
 
 // Pending jobs in dependency order: a job sits below the job it waits on.
 function chainOrder(list){
@@ -114,16 +140,30 @@ function card(j){
   const rows=[["Job",j.name],["Kind",j.kind],["Repo",j.repo],["Due",when(j.due)],["Depends on",j.depends_on],["Finished",j.finished&&when(j.finished)],
     ["From",j.from],["Budget",j.budget_usd!=null?"$"+j.budget_usd:""],["Worktree",j.cwd],["Token",j.token]]
     .filter(r=>r[1]).map(([k,v])=>"<dt>"+k+"</dt><dd>"+esc(v)+"</dd>").join("");
-  return '<details class="'+esc(j.pile)+'"><summary><div class="k">'+esc(short(j.name))+'</div><div class="r">'+esc(j.kind)+(j.repo?" · "+esc(j.repo):"")+
-    '</div><div class="m">Due '+esc(when(j.due))+(j.finished?" · finished "+esc(when(j.finished)):"")+'</div>'+wait+'</summary><dl>'+rows+'</dl></details>';
+  return '<details class="'+esc(j.pile)+'" data-job="'+esc(j.name)+'"'+(opened.has(j.name)?" open":"")+'><summary><div class="k">'+esc(short(j.name))+'</div><div class="r">'+esc(j.kind)+(j.repo?" · "+esc(j.repo):"")+
+    '</div><div class="m">Due '+esc(when(j.due))+(j.finished?" · finished "+esc(when(j.finished)):"")+'</div>'+wait+'</summary><dl>'+rows+'</dl><pre class="log" aria-label="Log">'+esc(logs.get(j.name)??"Loading log…")+'</pre></details>';
 }
 
+// A re-render replaces every card; an open log keeps its scroll, or its place at the end.
+// The open cards then fire toggle, which fetches their logs again.
 function render(){
+  const at=new Map([...document.querySelectorAll("details[open] .log")].map(p=>[p.parentNode.dataset.job,p.scrollTop+p.clientHeight>=p.scrollHeight-4?-1:p.scrollTop]));
   const of=p=>(jobs||[]).filter(j=>j.pile===p);
   $("counts").innerHTML=PILES.map(([p,l,c])=>'<div class="'+(of(p).length?c:"")+'"><b>'+(jobs?of(p).length:"–")+"</b><span>"+l+"</span></div>").join("");
   $("board").innerHTML=PILES.map(([p,l,c])=>{
     const js=p==="pending"?chainOrder(of(p)):of(p);
     return '<section class="'+c+'"><h2>'+l+"</h2>"+(!jobs?'<p class="empty">No data yet.</p>':js.length?js.map(card).join(""):'<p class="empty">Nothing here.</p>')+"</section>"}).join("");
+  document.querySelectorAll("details[open] .log").forEach(p=>{const t=at.get(p.parentNode.dataset.job);p.scrollTop=t==null||t<0?p.scrollHeight:t});
+}
+
+// Fetches the log of an open card and keeps it scrolled to the end unless the reader scrolled up.
+async function loadLog(el){
+  const job=el.dataset.job;let t;
+  try{const r=await fetch("/log?job="+encodeURIComponent(job),{cache:"no-store"});t=r.status===404?"No log: the job has not run.":await r.text();if(!r.ok&&r.status!==404)t="Couldn't read the log: "+t}
+  catch(e){t="Couldn't read the log: "+e.message}
+  logs.set(job,t);
+  const pre=el.querySelector(".log");if(!pre)return;
+  const end=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-4;pre.textContent=t;if(end)pre.scrollTop=pre.scrollHeight;
 }
 
 async function load(){
@@ -137,6 +177,7 @@ async function load(){
 }
 
 $("refresh").onclick=load;
+$("board").addEventListener("toggle",e=>{const el=e.target;if(el.open){opened.add(el.dataset.job);loadLog(el)}else opened.delete(el.dataset.job)},true);
 render();load();setInterval(()=>{if(!document.hidden)load()},10000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)load()});
 }
