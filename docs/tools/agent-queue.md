@@ -333,10 +333,11 @@ Any agent that can enqueue with `later` can list, move and cancel. `--from` is s
 
 `node bin/agent-queue-web.mjs` serves a read-only page of the queue at `http://127.0.0.1:8796` (`AQ_WEB_PORT` to change it), for the owner on this Mac. It has no dependencies and no build step.
 
-- `GET /` is the page: one column per pile (inbox, pending, running, and done and failed for the last day), with counts on top. Pending jobs are ordered along their `depends_on` chain, and a queued job that waits shows what it waits on. A card opens to every field `later list` gives. It polls every 10 seconds while the tab is visible.
+- `GET /` is the page: one column per pile (inbox, pending, running, and done and failed for the last day), with counts on top. Pending jobs are ordered along their `depends_on` chain, and a queued job that waits shows what it waits on. A card opens to every field `later list` gives and the job's log, scrolled to its end; open cards stay open across refreshes, so a running job's log follows along. It polls every 10 seconds while the tab is visible.
+- `GET /log?job=<name>` is the last 64 KiB of `$AGENT_QUEUE_DIR/logs/<name>.log`, what the job printed, with a note when earlier output was cut. A job that never ran has no log (404). The name must be a plain `*.job` name with no slash, so the path cannot leave `logs/` (400 otherwise). Added 2026-12-15.
 - `GET /jobs` is `later list` as `{generated_at, jobs: [...]}`, the shape the MCP door's `list_jobs` returns. A failing `later list` is a 500 with `{error}`.
 
-It listens on `127.0.0.1` only, and it answers only a `Host` of `127.0.0.1` or `localhost` on its port, so another site cannot read the queue through DNS rebinding. Anything but `GET` is a 405. It never queues, moves or cancels, and prompt text never appears, because `later list` does not print it. It is not a LaunchAgent: start it when you want it. Added 2026-12-15.
+It listens on `127.0.0.1` only, and it answers only a `Host` of `127.0.0.1` or `localhost` on its port, so another site cannot read the queue through DNS rebinding. Anything but `GET` is a 405. It never queues, moves or cancels, and prompt text never appears, because `later list` does not print it; a log shows only what the job printed. It is not a LaunchAgent: start it when you want it. Added 2026-12-15.
 
 ## Tokens
 
