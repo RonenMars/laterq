@@ -28,6 +28,7 @@ Scheduling prompts into running Claude Code, Codex or Cursor sessions is fragile
 | `~/.config/laterq/policy.json` (template: `config/agent-queue/policy.example.json`) | `deploys`: the named deploy commands (see Deploys). `kinds`: the job kinds `later --kind` accepts (per kind, the browser name and `deviceId`, the hosts it may open and the Chrome tools it gets). `tokens`: what each remote caller may queue (see Tokens) |
 | `bin/agent-queue-door.mjs` | The MCP door (see MCP door): an MCP server over HTTP that checks the Access JWT and drops each tool call as a request file; `verify` checks one JWT for `later intake` |
 | `bin/agent-queue-door` | `up` / `down`: runs the door in a locked-down container on `127.0.0.1:8795` |
+| `bin/agent-queue-web.mjs` | A read-only web page of the queue on `127.0.0.1:8796` (see Web page) |
 | `LaunchAgents/com.ronenmars.agent-queue-intake.plist.tmpl` | Runs `later intake` when a request file lands, and every 60s |
 | `bin/agent-queue-git` | The single git actions (see Git actions) |
 | `bin/agent-queue-deploy` | Runs one deploy command the policy lists, in its dir, unless the push hold applies to the dir's repo (see Deploys) |
@@ -327,6 +328,15 @@ A dependent finds its dependency by file name, so after the rename `move` rewrit
 `later cancel <job> --chain` also cancels still-queued (pending or inbox) dependents, found by a forward scan of `# depends-on:`. A descendant already in `running/` is skipped.
 
 Any agent that can enqueue with `later` can list, move and cancel. `--from` is still a label, not permission. With `--token`, move and cancel take only that token's jobs (see Tokens).
+
+## Web page
+
+`node bin/agent-queue-web.mjs` serves a read-only page of the queue at `http://127.0.0.1:8796` (`AQ_WEB_PORT` to change it), for the owner on this Mac. It has no dependencies and no build step.
+
+- `GET /` is the page: one column per pile (inbox, pending, running, and done and failed for the last day), with counts on top. Pending jobs are ordered along their `depends_on` chain, and a queued job that waits shows what it waits on. A card opens to every field `later list` gives. It polls every 10 seconds while the tab is visible.
+- `GET /jobs` is `later list` as `{generated_at, jobs: [...]}`, the shape the MCP door's `list_jobs` returns. A failing `later list` is a 500 with `{error}`.
+
+It listens on `127.0.0.1` only, and it answers only a `Host` of `127.0.0.1` or `localhost` on its port, so another site cannot read the queue through DNS rebinding. Anything but `GET` is a 405. It never queues, moves or cancels, and prompt text never appears, because `later list` does not print it. It is not a LaunchAgent: start it when you want it. Added 2026-12-15.
 
 ## Tokens
 
