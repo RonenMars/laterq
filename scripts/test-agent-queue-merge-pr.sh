@@ -151,7 +151,10 @@ push_feat_hook "$S/hook.pr_view.2" race
 run_merge; rc=$?
 check "a rejected lease fails the job" '[ $rc = 1 ] && ! merged'
 setup; advance_main h 2; echo BLOCKED > "$S/mss"; run_merge; rc=$?
-check "BLOCKED after the rebase push fails" '[ $rc = 1 ] && ! merged'
+check "BLOCKED that stays with CI green fails" '[ $rc = 1 ] && ! merged'
+# a required check still running reads as BLOCKED right after the push; it clears once CI is green
+setup; advance_main h 2; echo BLOCKED > "$S/mss"; echo "echo CLEAN > $S/mss" > "$S/hook.pr_view.4"; run_merge; rc=$?
+check "BLOCKED while CI runs, then CLEAN, merges" '[ $rc = 0 ] && merged'
 
 # --- CI wait
 setup; echo '[]' > "$S/checks.json"; run_merge; rc=$?

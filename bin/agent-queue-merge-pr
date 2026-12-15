@@ -152,8 +152,6 @@ update_branch() {
   oid=$(g rev-parse HEAD)
   log "pushed rebased head ${oid:0:7}"
   sleep "$SETTLE"
-  v=$(view) || stop "cannot read the PR"
-  [ "$(field .mergeStateStatus)" != BLOCKED ] || stop "PR is BLOCKED after the rebase push (signed commits required?)"
 }
 
 wait_green() {
@@ -183,6 +181,11 @@ log "CI green on ${oid:0:7}"
 
 v=$(view) || stop "cannot read the PR"
 [ "$(field .headRefOid)" = "$oid" ] || stop "head moved before the merge"
+# BLOCKED while a required check runs is normal; with CI green it means unsigned commits or a missing review.
+if [ "$(field .mergeStateStatus)" = BLOCKED ]; then
+  sleep "$SETTLE"; v=$(view) || stop "cannot read the PR"
+  [ "$(field .mergeStateStatus)" != BLOCKED ] || stop "PR is BLOCKED with CI green (signed commits or a review required?)"
+fi
 gh pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$oid" >/dev/null || stop "merge command failed"
 v=$(view) || stop "cannot read the PR"
 [ "$(field .state)" = MERGED ] || stop "merge did not land"

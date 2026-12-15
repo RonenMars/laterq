@@ -128,7 +128,7 @@ Every step that fails stops the job, files it under `failed/`, raises a macOS no
    1. `git fetch origin`, then `git rebase origin/<base>`.
    2. On any conflict: `git rebase --abort`, fail. The script never resolves conflicts.
    3. Re-read the PR state, then `git push --force-with-lease=<head>:<oldsha> origin <head>`. A rejected lease fails the job.
-   4. If a ruleset requires signed commits, the rebased commits are unsigned and the PR would sit `blocked`; detect `mergeStateStatus == BLOCKED` after the push and fail instead of merging. (`docs/claude-code/signed-commit-branches.md`.)
+   4. If a ruleset requires signed commits, the rebased commits are unsigned and the PR would sit `blocked`; detect `mergeStateStatus == BLOCKED` once CI is green and fail instead of merging; a required check still running also reads as `BLOCKED`, so the check waits for CI (changed 2026-12-15, after it failed a chain of ten merges). (`docs/claude-code/signed-commit-branches.md`.)
 6. **Wait for CI on the new head.** Poll `gh pr checks <n>` every 30 seconds until every check is `pass`, up to the timeout. The check list must be non-empty and its commit must equal the pushed sha: one green `security/snyk` alone is not a passing suite. Any `fail` stops at once; a timeout fails.
 7. **Re-check freshness.** If the PR is `BEHIND` again (the base moved while waiting), go back to step 5, at most twice, then fail.
 8. **Merge.** `gh pr merge <n> --squash --match-head-commit <sha>`. Not `--auto`, not `--admin`; `--match-head-commit` refuses the merge if the head changed since CI went green.
