@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — install the later queue from this checkout: a policy file to edit, the three LaunchAgents and the later skill.
+# install.sh — install the later queue from this checkout: a policy file to edit, the LaunchAgents and the later skill.
 # Re-run after moving the checkout. The MCP door is separate: bin/agent-queue-door up (docker).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
