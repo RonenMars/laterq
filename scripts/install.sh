@@ -13,8 +13,8 @@ for t in "$ROOT"/LaunchAgents/*.plist.tmpl; do
   sed -e "s|__LATERQ__|$ROOT|g" -e "s|__HOME__|$HOME|g" "$t" >"$out"
   launchctl bootstrap "gui/$(id -u)" "$out"
 done
-# the `later` skill, for each agent that has a skills dir
-for d in "$HOME"/{.claude,.codex,.cursor,.copilot}/skills; do
+# the `later` skill, for each other agent that has a skills dir; Claude Code gets it from the plugin (/plugin install laterq@ronenmars)
+for d in "$HOME"/{.codex,.cursor,.copilot}/skills; do
   if [ -d "$d" ]; then ln -sfn "$ROOT/skills/later" "$d/later"; fi
 done
 echo "installed from $ROOT; edit $CONF/policy.json"

@@ -7,6 +7,8 @@ description: Queue a task for Claude Code to run unattended at a set time, from 
 
 Queue a task that Claude Code runs headless (`claude -p`) through the launchd agent-queue runner. Only Claude Code runs queued tasks, whichever agent queued them.
 
+Needs laterq cloned at `~/dev/laterq` with `scripts/install.sh` run (that starts the runner); the commands below call that clone.
+
 ```bash
 ~/dev/laterq/bin/later --at 21:15 --cwd ~/dev/worktrees/<repo>/<slug> --from <claude-code|codex|cursor> "<self-contained prompt>"
 ~/dev/laterq/bin/later --run push-prs --only <repo>/<slug> --at 18:40 --from cursor
