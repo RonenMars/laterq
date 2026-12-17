@@ -354,7 +354,7 @@ Any agent that can enqueue with `later` can list, move and cancel. `--from` is s
 
 ## Web page
 
-`web/` is a Vite + React operator console. `node bin/agent-queue-web.mjs` serves it at `http://127.0.0.1:8796` (`AQ_WEB_PORT` to change it), for the owner on this Mac, after `npm --prefix web ci && npm --prefix web run build`. `scripts/install.sh` installs `com.ronenmars.agent-queue-web` so launchd keeps that process up. `npm --prefix web run dev` runs Vite on 5173 with the API on 8796 and is for development, not the agent. Added 2026-12-15; the React app 2026-12-16.
+`web/` is a Vite + React operator console. `node bin/agent-queue-web.mjs` serves it at `http://127.0.0.1:8796` (`AQ_WEB_PORT` to change it), for the owner on this Mac, after `npm --prefix web ci && npm --prefix web run build`, which `scripts/install.sh` runs. `scripts/install.sh` installs `com.ronenmars.agent-queue-web` so launchd keeps that process up. `npm --prefix web run dev` runs Vite on 5173 with the API on 8796 and is for development, not the agent. Added 2026-12-15; the React app 2026-12-16.
 
 - `GET /api/jobs` is `later list` as `{generated_at, jobs: [...]}`, the shape the MCP door's `list_jobs` returns. A failing `later list` is a 500 with `{error}`.
 - `GET /api/log?job=<name>` is the last 64 KiB of `$AGENT_QUEUE_DIR/logs/<name>.log`, what the job printed, with a note when earlier output was cut. A job that never ran has no log (404). The name must be a plain `*.job` name with no slash, so the path cannot leave `logs/` (400 otherwise).
@@ -364,7 +364,7 @@ Any agent that can enqueue with `later` can list, move and cancel. `--from` is s
 - `POST /api/jobs` queues through `later`; `POST /api/jobs/<name>/move` and `/cancel` call `later move` and `later cancel`. A POST needs `Origin` of this host (or `AQ_WEB_ORIGINS`, for Vite) and a JSON body. No `--deploy` and no `--token`.
 - Any other `GET` is a file of `web/dist` (`AQ_WEB_DIST`), or `index.html` for an app route. Missing `web/dist` is 503.
 
-The board is one column per pile (inbox, pending, running, and done and failed for the last day). Pending jobs are ordered along their `depends_on` chain. A card opens the log, scrolled to its end; open cards stay open across the 10-second refresh. Prompt text never appears, because `later list` does not print it; a log shows only what the job printed.
+The board is one column per pile (inbox, pending, running, and done and failed for the last day). Pending jobs are ordered along their `depends_on` chain. A card opens the log, scrolled to its end; open cards stay open across the 10-second refresh. A job page shows the job's fields, its log and its own `activity.jsonl` events. Chains lists every `depends_on` chain in the last-day list, first step on top, and marks where it stopped: its first failed job, or the first that waits on a cancelled one. Activity filters by repo and by caller (`from`). Prompt text never appears, because `later list` does not print it; a log shows only what the job printed.
 
 It listens on `127.0.0.1` only, and it answers only a `Host` of `127.0.0.1` or `localhost` on its port, so another site cannot read the queue through DNS rebinding.
 

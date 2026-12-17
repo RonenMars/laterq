@@ -36,3 +36,20 @@ export const orderPending = (jobs: Job[]): Job[] => {
 
 export const jobsInPile = (jobs: Job[], pile: Pile): Job[] =>
 	pile === 'pending' ? orderPending(jobs) : jobs.filter((j) => j.pile === pile);
+
+/** Jobs linked by depends_on, in any pile, root first; a job with no listed link in or out is left out. */
+export const chains = (jobs: Job[]): Job[][] => {
+	const names = new Set(jobs.map((j) => j.name));
+	const next = new Map<string, Job[]>();
+	for (const j of jobs)
+		if (j.depends_on && names.has(j.depends_on)) next.set(j.depends_on, [...(next.get(j.depends_on) ?? []), j]);
+	const walk = (j: Job): Job[] => [j, ...(next.get(j.name) ?? []).flatMap(walk)];
+	return jobs
+		.filter((j) => !(j.depends_on && names.has(j.depends_on)) && next.has(j.name))
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map(walk);
+};
+
+/** Where a chain stopped: its first failed job, or the first that waits on a cancelled one. */
+export const stoppedAt = (chain: Job[]): string | undefined =>
+	chain.find((j) => j.pile === 'failed' || j.waiting_on_cancelled)?.name;

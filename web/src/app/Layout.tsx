@@ -3,6 +3,7 @@ import { NavLink, Outlet } from 'react-router-dom';
 const links = [
 	{ to: '/', label: 'Board', end: true },
 	{ to: '/new', label: 'Queue', end: false },
+	{ to: '/chains', label: 'Chains', end: false },
 	{ to: '/activity', label: 'Activity', end: false },
 	{ to: '/reports', label: 'Reports', end: false },
 ];

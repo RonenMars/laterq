@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
-import { httpApi, jobKeys } from '@modules/core/api';
+import { activityKeys, httpApi, jobKeys } from '@modules/core/api';
 import { shortName, when } from '@modules/core/format/job';
 
 import { useJobs } from '@features/Board';
@@ -14,6 +14,8 @@ export function Job() {
 	const qc = useQueryClient();
 	const { data } = useJobs();
 	const job = data?.jobs.find((j) => j.name === name);
+	const activity = useQuery({ queryKey: activityKeys.all, queryFn: () => httpApi.listActivity(500) });
+	const events = (activity.data?.events ?? []).filter((e) => e.job === name);
 	const log = useQuery({
 		queryKey: jobKeys.log(name),
 		queryFn: () => httpApi.getLog(name),
@@ -67,6 +69,21 @@ export function Job() {
 			<pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-md border border-rule bg-card p-3 font-mono text-xs">
 				{logText}
 			</pre>
+			{events.length > 0 && (
+				<>
+					<h2 className="mt-6 mb-2 font-semibold text-lg">Events</h2>
+					<ol className="m-0 list-none p-0 text-sm">
+						{events.map((e) => (
+							<li key={`${e.ts}-${e.event}`} className="border-rule border-b py-1">
+								<time className="mr-3 font-mono text-mute">{when(e.ts)}</time>
+								<span className="font-semibold text-lime">{e.event}</span>
+								{e.pr && <span className="ml-2 font-mono">#{e.pr}</span>}
+								{e.detail && <span className="ml-2">{e.detail}</span>}
+							</li>
+						))}
+					</ol>
+				</>
+			)}
 			{(job?.pile === 'pending' || job?.pile === 'inbox') && (
 				<div className="mt-6 flex flex-col gap-4 sm:flex-row">
 					<form

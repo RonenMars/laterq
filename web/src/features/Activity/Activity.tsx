@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { activityKeys, httpApi } from '@modules/core/api';
@@ -10,11 +11,37 @@ export function Activity() {
 		queryFn: () => httpApi.listActivity(500),
 		refetchInterval: () => (document.visibilityState === 'hidden' ? false : 10_000),
 	});
-	const events = data?.events ?? [];
+	const all = data?.events ?? [];
+	const [repo, setRepo] = useState('');
+	const [from, setFrom] = useState('');
+	const options = (key: 'repo' | 'from') => [...new Set(all.map((e) => e[key]).filter(Boolean) as string[])].sort();
+	const events = all.filter((e) => (!repo || e.repo === repo) && (!from || e.from === from));
 	return (
 		<>
 			<h1 className="mt-0 font-semibold text-3xl">Activity</h1>
-			<p className="text-mute text-sm">Newest last. What the queue wrote to activity.jsonl; no prompt text.</p>
+			<p className="text-mute text-sm">Newest first. What the queue wrote to activity.jsonl; no prompt text.</p>
+			<div className="mb-4 flex flex-wrap gap-4 text-sm">
+				{(
+					[
+						['Repo', 'repo', repo, setRepo],
+						['Caller', 'from', from, setFrom],
+					] as const
+				).map(([label, key, value, set]) => (
+					<label key={key} className="flex items-center gap-2">
+						{label}
+						<select
+							value={value}
+							onChange={(e) => set(e.target.value)}
+							className="rounded-sm border border-rule bg-card px-2 py-1"
+						>
+							<option value="">All</option>
+							{options(key).map((o) => (
+								<option key={o}>{o}</option>
+							))}
+						</select>
+					</label>
+				))}
+			</div>
 			{error && <output className="block border-bad border-l-4 bg-card px-4 py-3">{error.message}</output>}
 			{events.length === 0 && !error ? (
 				<p className="text-mute">No events yet.</p>
