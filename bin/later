@@ -1,7 +1,7 @@
 #!/bin/bash
 # later — queue a Claude Code task from any agent. Claude Code is the only thing that runs it.
 #
-#   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
+#   later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--npm] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
 #   later --token <name> ...   any of the forms above or below, as a remote caller (see TOKENS below)
 #   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
 #   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
@@ -13,6 +13,8 @@
 #   later move <job> --at HH:MM|YYYY-MM-DDTHH:MM [--token <name>]
 #   later cancel <job> [--chain] [--token <name>]
 #
+# --npm widens a prompt job for dependency upgrades: npm install, the lint/build/test scripts, ncu, an nvm node, a
+# jobs-only npm cache, and network to the npm registry only. Its budget cap is NPM_MAX_BUDGET.
 # --run queues a registered script instead of a prompt (see RUNS below); queueing is the approval unless --review.
 # --kind queues a prompt that gets a kind's tools instead of a worktree's (see KINDS below): web-test drives one
 # Chrome browser on the kind's hosts and has no file or shell tool. A kind whose entry says review: true is always held.
@@ -42,6 +44,15 @@ ROOT="${AQ_ROOT:-$HOME/dev/worktrees}"
 TOOLS='Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *)'
 DENY='Edit(.git/**),Edit(**/.git/**)'   # no planting git hooks (Edit rules cover Write too)
 MAX_BUDGET=5
+# ponytail: one fixed npm widening for every --npm job; make it per repo if a second repo needs other scripts or hosts.
+# npm run and npx run code the job can edit (package.json, configs), so with --npm the sandbox, not the allowlist, is the limit.
+NPM_TOOLS='Bash(npm install),Bash(npm install *),Bash(npm run lint),Bash(npm run lint:fix),Bash(npx vitest run),Bash(npx vitest run *),Bash(npx ncu),Bash(npx ncu *)'
+# No npm run build: next build fetches Google Fonts over TLS that the sandbox cannot verify (Turbopack checks
+# certificates through trustd, which only enableWeakerNetworkIsolation opens), so the PR's CI builds instead.
+NPM_HOSTS='["registry.npmjs.org"]'
+NPM_MAX_BUDGET=20
+# The allowlist approves whole commands, so a pipe to tail or an "; echo $?" gets the call refused (seen in a real run).
+NPM_NOTE='Run each npm, npx and git command on its own: no pipes, redirects, ;, && or echo, or the call is refused. A failed command shows its exit code in the result.'
 GIT_RUNS='commit amend revert cherry-pick sync branch tag close-pr delete-branch edit-pr comment-pr draft-pr ready-pr reopen-pr rerun-ci status'   # --run names that are bin/agent-queue-git actions
 RUNS="merge-pr push-prs fork-pr deploy $GIT_RUNS"   # script registry for --run: name -> bin/agent-queue-<name>
 BIN="${AQ_BIN:-$(cd "$(dirname "$0")" && pwd)}"
@@ -53,7 +64,7 @@ usage() {
   cat <<'EOF'
 later — queue a Claude Code prompt or a registered script for the agent-queue runner.
 
-  later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
+  later [--at HH:MM|YYYY-MM-DDTHH:MM] --cwd <dir> [--npm] [--from <who>] [--depends-on <job>] [--budget <usd>] [--review] "<prompt>"
   later --run merge-pr --repo <owner/name> (--pr <n> | --branch <name>) [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run push-prs (--only <repo>/<slug> | --worktree <path>)... [--at ...] [--from <who>] [--depends-on <job>] [--review]
   later --run commit|amend|revert|cherry-pick|sync|branch|tag|close-pr|delete-branch|edit-pr|comment-pr|draft-pr|ready-pr|reopen-pr|rerun-ci|status [--only <repo>/<slug>] [--message <t>] [--commit <sha>] [--branch <b>] [--tag <t>] [--repo <o/r>] [--pr <n>]
@@ -67,7 +78,9 @@ later — queue a Claude Code prompt or a registered script for the agent-queue 
 --token <name> queues, moves or cancels as a remote caller: the policy file's entry for the name says which job types
 (prompt, merge-pr, push-prs, fork-pr, a kind) it may queue and its budget cap; its jobs wait in inbox/ unless the entry says
 review: false; move and cancel take only its own jobs. No --token: a local caller.
---cwd must be inside ~/dev/worktrees. --run takes no prompt and no --cwd; queueing is the approval.
+--cwd must be inside ~/dev/worktrees. --npm adds npm install, npm run lint|lint:fix|build, npx vitest run and npx ncu,
+an nvm node, a jobs-only npm cache and network to registry.npmjs.org and Google Fonts; budget up to 20. No --npm with --token.
+--run takes no prompt and no --cwd; queueing is the approval.
 --kind takes a prompt and no --cwd: web-test works in the one Chrome browser the kinds file names, on localhost pages only.
 --deploy queues the policy's command for <name> (deploys.<name>: dir and cmd); it always waits in inbox/.
 --review holds the job, prompt, --run or --kind, in inbox/ until /inbox approves it.
@@ -341,7 +354,7 @@ github_repo_of() {
 }
 
 at=; cwd=; from=unknown; dep=; budget=2; dest=pending; run=; repo=; pr=; branch=; kind=; deploy=
-onlys=(); wts=(); commit=; tag=; message=
+onlys=(); wts=(); commit=; tag=; message=; npm=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -351,6 +364,7 @@ while [[ $# -gt 0 ]]; do
     --depends-on) dep=${2:-}; shift 2 ;;
     --budget) budget=${2:-}; shift 2 ;;
     --review) dest=inbox; shift ;;
+    --npm) npm=true; shift ;;
     --run) run=${2:-}; shift 2 ;;
     --kind) kind=${2:-}; shift 2 ;;
     --deploy) deploy=${2:-}; shift 2 ;;
@@ -439,9 +453,10 @@ else
   [[ -n "$prompt" ]] || die "missing prompt"
   [[ -n "$cwd" ]] || die "--cwd is required"
 fi
+[[ $npm == false || -z "$kind$run$token" ]] || die "--npm goes only with a local prompt job: no --kind, --run or --token"
 [[ "$from" =~ ^[A-Za-z0-9._-]+$ ]] || die "--from may only contain letters, digits, . _ -"
 [[ -z "$dep" || "$dep" =~ ^[A-Za-z0-9._-]+\.job$ ]] || die "--depends-on must be a job file name"
-limit=$MAX_BUDGET
+limit=$MAX_BUDGET; [[ $npm == true ]] && limit=$NPM_MAX_BUDGET
 if [[ -n "$token" ]]; then
   tp=$(token_policy "$token") || exit 2
   jtype=${kind:-${run:-prompt}}
@@ -599,6 +614,7 @@ EOF
   exit 0
 fi
 
+tools=$TOOLS; [[ $npm == true ]] && { tools+=",$NPM_TOOLS"; prompt+=$'\n\n'"$NPM_NOTE"; }
 {
   echo '#!/bin/bash'
   echo "# from: $from"
@@ -608,6 +624,14 @@ fi
   echo "# budget-usd: $budget"
   [[ -n "$dep" ]] && echo "# depends-on: $dep"
   printf 'cd %q || exit 1\n' "$dir"
+  echo "npm=$npm hosts='$NPM_HOSTS'"   # written by later, so inherited variables cannot widen the job
+  # The newest nvm node (the sandbox reads ~/.nvm/versions/node); ~/.npmrc stays hidden, so npm must not look for it.
+  # A cache of the jobs' own: a job that could write ~/.npm could plant code in ~/.npm/_npx for an unsandboxed npx to run.
+  [[ $npm == true ]] && cat <<'EOF'
+nb=$(ls -d "$HOME"/.nvm/versions/node/v*/bin 2>/dev/null | sort -V | tail -1) && [[ -x "$nb/node" ]] || { echo "later: no nvm node" >&2; exit 1; }
+export PATH="$nb:$PATH" NPM_CONFIG_USERCONFIG=/dev/null NPM_CONFIG_CACHE="$HOME/.cache/laterq-npm"
+mkdir -p "$NPM_CONFIG_CACHE" || exit 1
+EOF
   # Guard-rail, built when the job runs (the ssh-agent socket path changes per agent start). --restricted drops
   # user and project settings and confines the file tools to the worktree; the sandbox does the same for the
   # shell (git and the repo's own hooks): network off, home unreadable except this worktree, its git dir and
@@ -616,14 +640,15 @@ fi
 # A repo hook can rewrite the worktree's .git file, so accept only a git dir that lists this worktree back.
 gitdir=$(cd "$(git rev-parse --git-common-dir)" && pwd -P) && git -C "$gitdir" worktree list --porcelain | grep -qxF "worktree $PWD" ||
   { echo "later: the git dir does not list $PWD as its worktree" >&2; exit 1; }
-settings=$(jq -nc --arg wt "$PWD" --arg git "$gitdir" --arg sock "${SSH_AUTH_SOCK:-}" '{
+settings=$(jq -nc --arg wt "$PWD" --arg git "$gitdir" --arg sock "${SSH_AUTH_SOCK:-}" --argjson npm "$npm" --argjson hosts "$hosts" '{
   includeCoAuthoredBy: false,
   hooks: {PreToolUse: [{matcher: "Bash", hooks: [
     {type: "command", command: "~/.claude/bin/node ~/.claude/scripts/block-coauthor.js"},
     {type: "command", command: "~/.claude/bin/node ~/.claude/scripts/block-invalid-commit.js"}]}]},
   sandbox: {enabled: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, failIfUnavailable: true,
-    network: {allowUnixSockets: ([$sock] - [""])},
-    filesystem: {denyRead: ["~/"], allowRead: [$wt, $git, "~/.gitconfig", "~/.gitconfig-local", "~/.gitignore_global", "~/dotfiles/git"]}}
+    network: ({allowUnixSockets: ([$sock] - [""])} + if $npm then {allowedDomains: $hosts} else {} end),
+    filesystem: ({denyRead: ["~/"], allowRead: ([$wt, $git, "~/.gitconfig", "~/.gitconfig-local", "~/.gitignore_global", "~/dotfiles/git"]
+      + if $npm then ["~/.nvm/versions/node", "~/.cache/laterq-npm"] else [] end)} + if $npm then {allowWrite: ["~/.cache/laterq-npm"]} else {} end)}
 }') || exit 1
 # --restricted loads no CLAUDE.md. claude reads this file outside the sandbox, so never follow a link.
 md=(); [[ -f CLAUDE.md && ! -L CLAUDE.md ]] && md=(--append-system-prompt-file CLAUDE.md)
@@ -631,7 +656,7 @@ EOF
   echo "\"\$HOME/.local/bin/claude\" -p \"\$(cat <<'$tag'"   # the pinned copy (docs/tools/claude-pin.md), whatever PATH says
   printf '%s\n' "$prompt"
   echo "$tag"
-  echo ")\" --restricted --strict-mcp-config --tools 'Read,Grep,Glob,Edit,Write,Bash' --allowedTools \"Read(/\$PWD/**),Edit(/\$PWD/**),$TOOLS\" --disallowedTools '$DENY' --permission-mode dontAsk --settings \"\$settings\" \"\${md[@]}\" --max-budget-usd $budget </dev/null"
+  echo ")\" --restricted --strict-mcp-config --tools 'Read,Grep,Glob,Edit,Write,Bash' --allowedTools \"Read(/\$PWD/**),Edit(/\$PWD/**),$tools\" --disallowedTools '$DENY' --permission-mode dontAsk --settings \"\$settings\" \"\${md[@]}\" --max-budget-usd $budget </dev/null"
 } >"$tmp"
 mv "$tmp" "$Q/$dest/$name"   # the runner globs *.job, so a half-written file is never claimed
 

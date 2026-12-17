@@ -91,6 +91,28 @@ A second real run (2026-12-10) used a hostile pre-commit hook: network, an outsi
 
 Not verified: real repos' pre-commit hooks under the sandbox. A hook that needs the network or files under home (an nvm node, `~/.npm`, a cache) fails, and the job's commit fails with it; the job log shows the hook's error.
 
+## npm jobs
+
+Added 2026-12-17, for dependency upgrades (a lockfile that `npm install` did not write fails CI's `npm ci`).
+`later --cwd <worktree> --npm "<prompt>"` is a prompt job with the guard-rail above, widened in four places and nowhere else:
+
+| Widening | What it allows |
+|---|---|
+| Allowlist | `npm install` with or without packages, `npm run lint`, `npm run lint:fix`, `npx vitest run [...]`, `npx ncu [...]` |
+| `sandbox.network.allowedDomains` | `registry.npmjs.org` |
+| `sandbox.filesystem` | Reads `~/.nvm/versions/node` and `~/.cache/laterq-npm`; writes that cache only (`NPM_CONFIG_CACHE`). Not `~/.npm`: a job that could write it could plant code in `~/.npm/_npx` for a later unsandboxed `npx` to run. `~/.npmrc` stays hidden (`NPM_CONFIG_USERCONFIG=/dev/null`), so no registry token is readable and private packages do not install |
+| Budget | Up to `NPM_MAX_BUDGET` (20) instead of 5 |
+
+The job puts the newest `~/.nvm/versions/node/v*/bin` first on `PATH` and adds a line to the prompt asking for bare commands: the allowlist approves whole commands, so `npm install | tail` is refused.
+`later` writes `npm=` and `hosts=` into the job, so an inherited variable cannot widen a plain job. `--npm` is refused with `--token`, `--kind` and `--run`, and the door has no field for it.
+
+**Known and accepted: the sandbox is the limit, not the allowlist.** `npm run` and `npx vitest` run code the job can edit (package.json scripts, configs), and `npm install` runs packages' install scripts.
+All of it runs inside the sandbox above: no other host, no home outside the worktree, the git dir, node and the jobs' cache, and no write outside the worktree and that cache.
+What a job leaves behind is its worktree's `node_modules` and the jobs' cache, which only the next npm job reads. Review the diff before the chained push, as for any prompt job.
+The fixed lists suit threadbase-website; widen `NPM_TOOLS` or `NPM_HOSTS` in `bin/later` for another repo.
+Verified 2026-12-17 on threadbase-website with a real job: `npm install` (through the sandbox proxy, with npm 11 blocking four packages' install scripts), `npm run lint`, `npx vitest run` (341 tests) and `npx ncu` pass; `npm run build` is refused.
+`next build` cannot run in the sandbox anyway: Turbopack checks Google Fonts' certificates through `trustd`, which only `sandbox.enableWeakerNetworkIsolation` opens, and with that set the job's Bash calls were refused.
+
 ## Job kinds
 
 Added 2026-12-10. A kind is a third job shape beside the prompt job and the script job: a prompt that gets a fixed set of tools instead of a worktree.
