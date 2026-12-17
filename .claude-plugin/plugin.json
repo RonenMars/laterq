@@ -1,6 +1,6 @@
 {
   "name": "laterq",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "The later skill: queue Claude Code jobs to run unattended at a set time through a launchd queue on macOS. Needs a laterq clone with scripts/install.sh run.",
   "author": {
     "name": "Ronen Bar-Vichman",
