@@ -130,12 +130,16 @@ case "$vis" in
   *) anytime "$REPO" || ! hold || stop "held: $REPO is public or unreadable and the push hold is on" ;;
 esac
 
+# A worktree folder is named after the main checkout (tb-mobile), which need not be the repo's name:
+# take any worktree on the branch whose origin is $REPO, preferring the folder named after the repo.
 wt=""
-for d in "$WT_ROOT/${REPO#*/}"/*/; do
+for d in "$WT_ROOT/${REPO#*/}"/*/ "$WT_ROOT"/*/*/; do
   [ -e "${d}.git" ] || continue
-  [ "$("$GIT" -C "$d" symbolic-ref --short -q HEAD)" = "$head" ] && { wt=${d%/}; break; }
+  [ "$("$GIT" -C "$d" symbolic-ref --short -q HEAD)" = "$head" ] || continue
+  [[ $d == "$WT_ROOT/${REPO#*/}/"* ]] || [[ $("$GIT" -C "$d" config --get remote.origin.url) =~ [:/]"$REPO"(\.git)?$ ]] || continue
+  wt=${d%/}; break
 done
-[ -n "$wt" ] || stop "no worktree for branch $head under $WT_ROOT/${REPO#*/}"
+[ -n "$wt" ] || stop "no worktree for branch $head of $REPO under $WT_ROOT"
 [ -z "$(g status --porcelain)" ] || stop "worktree $wt has uncommitted changes"
 log "worktree $wt, branch $head, base $base"
 
