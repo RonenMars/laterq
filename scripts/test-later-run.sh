@@ -95,6 +95,7 @@ check "list includes running read-only" '"$LATER" list | jq -s -e "map(select(.n
 check "list does not move running" '[ -f "$T/q/running/running-now.job" ]'
 
 jc=$("$LATER" --run merge-pr --repo o/r --pr 9 --depends-on "$jb" --from codex --at 21:15)
+check "list does not flag a waiter on a live job" '"$LATER" list | jq -s -e "map(select(.name == \"$(basename "$jc")\")) | length == 1 and .[0].waiting_on_cancelled == false and .[0].waiting_on_dependency == true" >/dev/null'
 jcn=$(basename "$jc")
 check "cancel --chain moves named and still-queued descendants" '"$LATER" cancel "$jb" --chain; [ -f "$T/q/cancelled/$jb" ] && [ -f "$T/q/cancelled/$jcn" ]'
 check "cancel --chain skips running" '"$LATER" cancel running-now.job --chain; [ -f "$T/q/running/running-now.job" ] && [ ! -f "$T/q/cancelled/running-now.job" ]'

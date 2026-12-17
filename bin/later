@@ -125,39 +125,46 @@ cmd_list() {
     "--pile pending"|"--pile inbox"|"--pile running"|"--pile done"|"--pile failed") piles=$2 ;;
     *) die "list takes only --pile pending|inbox|running|done|failed" ;;
   esac
-  local pile f name due kind repo dep waiting blocked finished ct since=$(( ${AQ_NOW:-$(date +%s)} - 86400 ))
+  # One jq reads every listed job: a process per job made list take seconds, longer than the web page waits under launchd.
+  local pile f ct since=$(( ${AQ_NOW:-$(date +%s)} - 86400 )) files=() cts=
   for pile in $piles; do
-    for f in "$Q/$pile"/*.job; do
-      [[ -e "$f" ]] || continue
-      name=${f##*/}
-      finished=
-      if [[ $pile == done || $pile == failed ]]; then
-        ct=$(stat -f %c "$f") || continue   # the runner renames a job into done/ or failed/ as it ends: ctime is when
-        (( ct >= since )) || continue
-        finished=$(date -r "$ct" +%Y-%m-%dT%H:%M)
-      fi
-      due=${name%%_*}
-      kind=$(hdr run "$f"); [[ -n "$kind" ]] || kind=$(hdr kind "$f"); [[ -n "$kind" ]] || kind=prompt
-      repo=$(hdr repo "$f")
-      dep=$(hdr depends-on "$f")
-      waiting=false
-      [[ -n "$dep" && -e "$Q/cancelled/$dep" ]] && waiting=true
-      blocked=false
-      [[ -n "$dep" && ! -e "$Q/done/$dep" ]] && blocked=true
-      jq -nc --arg name "$name" --arg pile "$pile" --arg due "$due" --arg kind "$kind" \
-        --arg repo "$repo" --arg depends_on "$dep" --argjson waiting_on_cancelled "$waiting" \
-        --argjson waiting_on_dependency "$blocked" --arg from "$(hdr from "$f")" --arg budget "$(hdr budget-usd "$f")" \
-        --arg cwd "$(hdr cwd "$f")" --arg finished "$finished" --arg token "$(job_token "$f")" \
-        '{name:$name,pile:$pile,due:$due,kind:$kind,waiting_on_cancelled:$waiting_on_cancelled,waiting_on_dependency:$waiting_on_dependency}
-         + (if $repo == "" then {} else {repo:$repo} end)
-         + (if $depends_on == "" then {} else {depends_on:$depends_on} end)
-         + (if $from == "" then {} else {from:$from} end)
-         + (if $budget == "" then {} else {budget_usd:($budget | tonumber? // $budget)} end)
-         + (if $cwd == "" then {} else {cwd:$cwd} end)
-         + (if $finished == "" then {} else {finished:$finished} end)
-         + (if $token == "" then {} else {token:$token} end)'
-    done
+    if [[ $pile == done || $pile == failed ]]; then
+      # the runner renames a job into done/ or failed/ as it ends: ctime is when
+      while read -r ct f; do
+        (( ct >= since )) && files+=("$f") && cts+="$f"$'\t'"$ct"$'\n'
+      done < <(stat -f '%c %N' "$Q/$pile"/*.job 2>/dev/null)
+    else
+      for f in "$Q/$pile"/*.job; do [[ -e "$f" ]] && files+=("$f"); done
+    fi
   done
+  (( ${#files[@]} )) || return 0
+  # jq goes on past a job the runner moved after the glob and exits 2 at the end: that job is just left out.
+  jq -nRc --arg files "$(printf '%s\n' "${files[@]}")" --arg cts "$cts" --arg done "$(printf '%s\n' "$Q"/done/*.job)" --arg cancelled "$(printf '%s\n' "$Q"/cancelled/*.job)" '
+    def names($s): $s | split("\n") | map(split("/")[-1] | {(.): true}) | add // {};
+    def hdr($l; $k): first($l[] | select(startswith("# \($k): ")) | .[("# \($k): " | length):]) // "";
+    def nonempty: select(. != "");
+    names($done) as $done | names($cancelled) as $cancelled
+    | ($cts | split("\n") | map(nonempty | split("\t") | {(.[0]): (.[1] | tonumber)}) | add // {}) as $ct
+    # seeded with every name, so an empty job (no input lines) is still listed
+    | reduce inputs as $line (reduce ($files | split("\n")[] | nonempty) as $f ({}; .[$f] = []); .[input_filename] += [$line])
+    | to_entries[] | .key as $f | .value as $l
+    | ($f | split("/")) as $p | $p[-1] as $name
+    # the token counts only in the header lines, so a prompt line cannot claim one
+    | ($l[1:] | (map(startswith("# ") | not) | index(true)) as $i | if $i then .[:$i] else . end) as $head
+    | hdr($l; "depends-on") as $dep | hdr($l; "budget-usd") as $budget
+    | ($ct[$f] // null) as $finished
+    | {name: $name, pile: $p[-2], due: ($name | split("_")[0]),
+       kind: ((hdr($l; "run") | nonempty) // (hdr($l; "kind") | nonempty) // "prompt"),
+       waiting_on_cancelled: ($dep != "" and $cancelled[$dep] == true),
+       waiting_on_dependency: ($dep != "" and $done[$dep] != true)}
+    + (hdr($l; "repo") | if . == "" then {} else {repo: .} end)
+    + (if $dep == "" then {} else {depends_on: $dep} end)
+    + (hdr($l; "from") | if . == "" then {} else {from: .} end)
+    + (if $budget == "" then {} else {budget_usd: ($budget | tonumber? // $budget)} end)
+    + (hdr($l; "cwd") | if . == "" then {} else {cwd: .} end)
+    + (if $finished == null then {} else {finished: ($finished | strflocaltime("%Y-%m-%dT%H:%M"))} end)
+    + (first($head[] | select(startswith("# token: ")) | .[9:]) // "" | if . == "" then {} else {token: .} end)
+  ' "${files[@]}" || [[ $? -eq 2 ]]
 }
 
 # --at value -> runner stamp (local time); HH:MM already passed today means tomorrow.
