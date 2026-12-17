@@ -11,6 +11,7 @@ A launchd queue that runs Claude Code jobs on a Mac at a set time, plus an MCP d
 - `node bin/agent-queue-web.mjs` shows the queue as a web page on `http://127.0.0.1:8796`.
 
 Install with `scripts/install.sh`, then edit `~/.config/laterq/policy.json`.
+It links the `later` skill for Codex, Cursor and Copilot; Claude Code gets it as a plugin: `/plugin marketplace add RonenMars/claude-marketplace`, then `/plugin install laterq@ronenmars`.
 Everything else is in `docs/tools/agent-queue.md`.
 Tests: `for t in scripts/test-*.sh; do bash "$t"; done`.
 
