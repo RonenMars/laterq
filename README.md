@@ -34,7 +34,7 @@ Then ask in plain words, and the `laterq:later` skill turns the request into a `
 
 You can also call it by name with `/laterq:later`.
 A prompt job runs `claude -p` in its worktree with no conversation, so the request has to say what done means.
-The job's worktree must be under `~/dev/worktrees/`, and Claude Code must already trust it, or its git commands are denied.
+The job's worktree must be under `~/dev/worktrees/`; it needs no trust step first.
 Results land in `~/.agent-queue/done/` or `failed/`, with the log in `~/.agent-queue/logs/<job>.log` and on the web console at `http://127.0.0.1:8796`.
 Update the skill with `claude plugin marketplace update ronenmars`, then `claude plugin update laterq@ronenmars`.
 
