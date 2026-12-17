@@ -1,0 +1,14 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["typescript", "import", "react", "jsx-a11y"],
+	"categories": {
+		"correctness": "error"
+	},
+	"rules": {
+		"react/jsx-no-target-blank": "error",
+		"react/no-unknown-property": "error",
+		"react/rules-of-hooks": "error",
+		"react/exhaustive-deps": "warn"
+	},
+	"ignorePatterns": ["dist"]
+}

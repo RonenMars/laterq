@@ -8,7 +8,8 @@ A launchd queue that runs Claude Code jobs on a Mac at a set time, plus an MCP d
 - `bin/agent-queue-run` runs due jobs every 60 seconds.
 - `bin/agent-queue-door.mjs` is the MCP door.
 - `later intake` turns the door's requests into jobs, under the rules in your policy file.
-- `node bin/agent-queue-web.mjs` shows the queue as a web page on `http://127.0.0.1:8796`.
+- `node bin/agent-queue-web.mjs` serves the queue web app on `http://127.0.0.1:8796` (build `web/` first). `scripts/install.sh` keeps it up as a LaunchAgent; `npm --prefix web run dev` is Vite for local development.
+
 
 Install with `scripts/install.sh`, then edit `~/.config/laterq/policy.json`.
 It links the `later` skill for Codex, Cursor and Copilot; Claude Code gets it as a plugin: `/plugin marketplace add RonenMars/claude-marketplace`, then `/plugin install laterq@ronenmars`.

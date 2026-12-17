@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# install.sh — install the later queue from this checkout: a policy file to edit, the three LaunchAgents and the later skill.
+# install.sh — install the later queue from this checkout: a policy file to edit, the LaunchAgents and the later skill.
 # Re-run after moving the checkout. The MCP door is separate: bin/agent-queue-door up (docker).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CONF="$HOME/.config/laterq" LA="$HOME/Library/LaunchAgents"
 mkdir -p "$CONF" "$LA"
 [ -e "$CONF/policy.json" ] || cp "$ROOT/config/agent-queue/policy.example.json" "$CONF/policy.json"
+# the web app the agent-queue-web LaunchAgent serves (web/dist is not in git)
+npm --prefix "$ROOT/web" ci --silent && npm --prefix "$ROOT/web" run build --silent
 for t in "$ROOT"/LaunchAgents/*.plist.tmpl; do
   name=$(basename "$t" .tmpl) out="$LA/$(basename "$t" .tmpl)"
   launchctl bootout "gui/$(id -u)/${name%.plist}" 2>/dev/null || true

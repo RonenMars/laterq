@@ -1,0 +1,84 @@
+@import 'tailwindcss';
+
+@font-face {
+	font-family: 'Sora';
+	src: url('./fonts/Sora.ttf') format('truetype');
+	font-weight: 100 800;
+	font-style: normal;
+	font-display: swap;
+}
+
+@theme {
+	--font-sans: 'Sora', ui-sans-serif, system-ui, sans-serif;
+	--font-mono: ui-monospace, 'Menlo', 'Cascadia Code', monospace;
+	--color-night: #12061c;
+	--color-ink: #f4e8ff;
+	--color-mute: #c9a8d8;
+	--color-rule: #3a2450;
+	--color-card: #1c0d2e;
+	--color-magenta: #ff2bd6;
+	--color-lime: #b6ff3a;
+	--color-bad: #ff6b7a;
+}
+
+:root {
+	color-scheme: dark;
+	--bg: var(--color-night);
+	--ink: var(--color-ink);
+}
+
+html,
+body,
+#root {
+	min-height: 100dvh;
+	background: var(--color-night);
+	color: var(--color-ink);
+	font-family: var(--font-sans);
+}
+
+::selection {
+	background: var(--color-magenta);
+	color: var(--color-night);
+}
+
+:focus-visible {
+	outline: 3px solid var(--color-magenta);
+	outline-offset: 2px;
+}
+
+input,
+textarea,
+select,
+button {
+	font: inherit;
+}
+
+.skip {
+	position: absolute;
+	left: -999px;
+	top: 0.75rem;
+	z-index: 50;
+	background: var(--color-magenta);
+	color: var(--color-night);
+	padding: 0.5rem 0.75rem;
+}
+.skip:focus {
+	left: 0.75rem;
+}
+
+@keyframes pulse-run {
+	from {
+		box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-lime) 55%, transparent);
+	}
+	to {
+		box-shadow: 0 0 0 10px transparent;
+	}
+}
+.running-dot {
+	animation: pulse-run 1.4s ease-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+	.running-dot {
+		animation: none;
+	}
+}
