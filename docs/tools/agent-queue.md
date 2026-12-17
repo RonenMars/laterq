@@ -45,7 +45,7 @@ A failure raises a macOS notification.
 later --run push-prs --only tb-mobile/pr1726 --at 18:40 --from cursor
 ```
 
-Queued prompt runs use `--permission-mode dontAsk` and the guard-rail below; git commands additionally need the worktree to be trusted by Claude Code (open `claude` in it once). See `docs/tools/agent-queue-phase2-design.md`.
+Queued prompt runs use `--permission-mode dontAsk` and the guard-rail below. A worktree needs no trust entry in `~/.claude.json`: on 2026-12-17 (Claude Code 2.1.348) a prompt job in a fresh, untrusted worktree ran `git status`, `log`, `add` and `commit`, and the commit was signed. See `docs/tools/agent-queue-phase2-design.md`.
 
 A `# depends-on: <job name>` line makes a job wait for that job to reach `done/`, or fail if it fails. A dependency in `cancelled/` is neither: the waiter stays in pending or inbox and does not run.
 
