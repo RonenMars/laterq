@@ -69,6 +69,8 @@ Since 2026-12-09 the allowlist and `dontAsk` are no longer the whole limit: a pr
 
 The catch, tested 2026-11-18: under dontAsk, `Bash(git ...)` allow rules did not take effect in a directory without its own trust entry in `~/.claude.json` (`~/dev` is trusted, `~/dev/worktrees/*` is not inherited, and none of the 30 worktrees has an entry). A real worktree (`ali-sum/build-extension`) and fresh sandbox repos denied `git log`; `~/dotfiles`, which is trusted, allowed it; a bare `Bash` or `Bash(ls:*)` rule worked everywhere. The cause is inferred from that pattern, not read from the CLI. Owner's decision: keep dontAsk and trust each worktree that needs git by opening `claude` there once. In an untrusted worktree a queued run can read, edit and write but not run git.
 
+No longer true since jobs run `--restricted` (2026-12-09): on 2026-12-17, with Claude Code 2.1.348, a prompt job in a fresh worktree with no trust entry ran `git status`, `log`, `add` and `commit` (signed, `%G?` = G), and the run added no trust entry. Opening `claude` in a worktree first is not needed.
+
 ## Trust
 
 Anything that can enqueue can steer a Claude run with repo access. A prompt-injected Cursor session could queue a harmful task.
