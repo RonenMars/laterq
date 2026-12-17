@@ -44,6 +44,6 @@ The run can read, edit and write inside its worktree, and `git status|diff|log|a
 
 It sees the worktree's root `CLAUDE.md`, not the user's global one or their settings, so put any other rule it must follow in the prompt. The repo's pre-commit hook runs under the same limits: one that needs the network or files under home fails the commit.
 
-Git commands only work in a worktree Claude Code trusts. In an untrusted one the run can still read, edit and write files but every git command is denied, so open `claude` in the worktree once and accept the trust dialog before queueing a task that needs git. To push worktree branches and open PRs after hours, use `later --run push-prs --only <repo>/<slug>` (see `docs/tools/agent-queue.md`). Two merges are two `--run merge-pr` jobs chained with `--depends-on`.
+The worktree needs no trust step: git works in a fresh one. To push worktree branches and open PRs after hours, use `later --run push-prs --only <repo>/<slug>` (see `docs/tools/agent-queue.md`). Two merges are two `--run merge-pr` jobs chained with `--depends-on`.
 
 Never put secrets in the prompt: it is stored in a file under `~/.agent-queue/`.
