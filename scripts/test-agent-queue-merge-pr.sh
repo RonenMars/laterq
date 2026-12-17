@@ -130,6 +130,11 @@ check "a public repo not in push_anytime is held" '[ $rc = 1 ] && ! merged'
 # --- worktree
 setup; $GIT -C "$T/work" worktree remove --force "$T/wt/r/feat"; run_merge; rc=$?
 check "no worktree for the branch fails" '[ $rc = 1 ] && ! merged && grep -q worktree $T/out'
+# a worktree folder named after the checkout, not the repo: found by its origin
+setup; mkdir -p "$T/wt/x-r"; $GIT -C "$T/work" worktree move "$T/wt/r/feat" "$T/wt/x-r/feat"; cm config remote.origin.url "git@github.com:o/r.git"; cm config "url.$ORIGIN.insteadOf" "git@github.com:o/r.git"; run_merge; rc=$?
+check "a worktree under another folder name is found by its origin" '[ $rc = 0 ] && merged'
+setup; mkdir -p "$T/wt/x-r"; $GIT -C "$T/work" worktree move "$T/wt/r/feat" "$T/wt/x-r/feat"; cm config remote.origin.url "git@github.com:o/other-r.git"; cm config "url.$ORIGIN.insteadOf" "git@github.com:o/other-r.git"; run_merge; rc=$?
+check "a worktree on the branch of another repo is not used" '[ $rc = 1 ] && ! merged && grep -q worktree $T/out'
 setup; echo dirty > "$T/wt/r/feat/g"; run_merge; rc=$?
 check "dirty worktree fails" '[ $rc = 1 ] && ! merged'
 setup; ( cd "$T/wt/r/feat" && echo l > local && $GIT add local && $GIT -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm local ); run_merge; rc=$?
