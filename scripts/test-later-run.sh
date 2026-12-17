@@ -194,7 +194,7 @@ check "push-prs writes the origin as the runner key" 'grep -qx "# repo: o/r" $jo
 
 # Guard-rail: run a generated prompt job against a stub claude and inspect what it would launch.
 mkdir -p "$T/home/.local/bin" "$T/stub"
-printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "$ARGS_OUT"\n' > "$T/home/.local/bin/claude"; chmod +x "$T/home/.local/bin/claude"
+printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "$ARGS_OUT"\necho "$PATH $NPM_CONFIG_USERCONFIG $NPM_CONFIG_CACHE" > "$ARGS_OUT.env"\n' > "$T/home/.local/bin/claude"; chmod +x "$T/home/.local/bin/claude"
 printf '#!/bin/bash\ntouch "$ARGS_OUT.path"\n' > "$T/stub/claude"; chmod +x "$T/stub/claude"   # a claude on PATH must not be the one that runs
 W=$(cd "$T/root/r/real" && pwd -P); GD=$(cd "$T/seed/.git" && pwd -P)
 echo "# rules" > "$W/CLAUDE.md"
@@ -250,6 +250,26 @@ mkdir "$TW/fake"; echo "ref: refs/heads/main" > "$TW/fake/HEAD"; echo "$V/.git" 
 echo "gitdir: $TW/fake" > "$TW/.git"; rm -f "$T/args"
 ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash "$tj" 2>/dev/null; rc=$?
 check "a fake git dir sharing another repo's objects stops the job" '[ $rc != 0 ] && [ ! -e $T/args ]'
+# --npm: the same guard-rail, widened for dependency upgrades only.
+mkdir -p "$T/home/.nvm/versions/node/v22.18.0/bin" "$T/home/.nvm/versions/node/v24.11.0/bin"
+printf '#!/bin/bash\n' | tee "$T/home/.nvm/versions/node/v22.18.0/bin/node" > "$T/home/.nvm/versions/node/v24.11.0/bin/node"
+chmod +x "$T"/home/.nvm/versions/node/*/bin/node
+nj=$("$LATER" --cwd "$W" --npm --budget 15 "upgrade deps"); rc=$?
+check "--npm queues a prompt job with a budget above the plain cap" '[ $rc = 0 ] && bash -n $nj'
+check "--npm budget is capped at 20" 'fails --cwd "$W" --npm --budget 21 "x" && fails --cwd "$W" --budget 6 "x"'
+check "--npm goes with no --kind, --run or --token" 'fails --npm --run merge-pr --repo o/r --pr 7 && fails --npm --kind web-test "x" && fails --npm --token remote --cwd "$W" "x"'
+rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" SSH_AUTH_SOCK=/tmp/agent.sock npm=false hosts='["evil.com"]' bash "$nj"
+S=$(arg --settings)
+check "--npm adds the npm commands to the allowlist" '[ "$(arg --allowedTools)" = "Read(/$W/**),Edit(/$W/**),Grep,Glob,Bash(git status *),Bash(git diff *),Bash(git log *),Bash(git add *),Bash(git commit *),Bash(npm install),Bash(npm install *),Bash(npm run lint),Bash(npm run lint:fix),Bash(npx vitest run),Bash(npx vitest run *),Bash(npx ncu),Bash(npx ncu *)" ]'
+check "--npm network reaches only the registry, whatever the environment says" 'jq -e ".sandbox.network == {allowUnixSockets: [\"/tmp/agent.sock\"], allowedDomains: [\"registry.npmjs.org\"]}" <<<"$S" >/dev/null'
+check "--npm reads node and the jobs' npm cache, writes only that cache" 'jq -e ".sandbox.filesystem == {denyRead: [\"~/\"], allowRead: [\"$W\", \"$GD\", \"~/.gitconfig\", \"~/.gitconfig-local\", \"~/.gitignore_global\", \"~/dotfiles/git\", \"~/.nvm/versions/node\", \"~/.cache/laterq-npm\"], allowWrite: [\"~/.cache/laterq-npm\"]}" <<<"$S" >/dev/null'
+check "--npm tells the job to run commands bare" '[ "$(sed -n "/^-p\$/,/^--restricted\$/p" $T/args | sed -n 2p)" = "upgrade deps" ] && grep -q "no pipes" $T/args'
+check "--npm keeps the rest of the guard-rail" 'grep -qx -- --restricted $T/args && jq -e ".sandbox.enabled and .sandbox.allowUnsandboxedCommands == false" <<<"$S" >/dev/null && [ "$(arg --max-budget-usd)" = 15 ]'
+check "--npm job puts the newest nvm node first on PATH, hides ~/.npmrc and uses the jobs' cache" 'grep -q "^$T/home/.nvm/versions/node/v24.11.0/bin:.* /dev/null $T/home/.cache/laterq-npm\$" $T/args.env && [ -d $T/home/.cache/laterq-npm ]'
+rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" npm=true hosts='["evil.com"]' bash "$gj"
+check "an inherited npm variable does not widen a plain job" 'jq -e ".sandbox.network | has(\"allowedDomains\") | not" <<<"$(arg --settings)" >/dev/null && ! arg --allowedTools | grep -q npm'
+rm -rf "$T/home/.nvm"; rm -f "$T/args"; ARGS_OUT=$T/args HOME="$T/home" PATH="$T/stub:$PATH" bash "$nj" 2>/dev/null; rc=$?
+check "--npm job without an nvm node stops before claude" '[ $rc != 0 ] && [ ! -e $T/args ]'
 mkdir "$T/root/r/a),Bash(x" "$T/root/r/sp ace"
 check "a --cwd that would break out of a permission rule is refused" '! "$LATER" --cwd "$T/root/r/a),Bash(x" "say hi" 2>/dev/null'
 check "a --cwd with a space is refused" '! "$LATER" --cwd "$T/root/r/sp ace" "say hi" 2>/dev/null'
